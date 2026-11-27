@@ -604,9 +604,14 @@ class MotionAndInteractiveUiTest {
     }
 
     @Test
-    fun activeTrackMetadata_keepsLiquidGlassBackgrounds() {
+    fun activeTrackMetadata_hasZeroDarkBoxAndKeepsQualityBadgeGlass() {
         val npSource = File("src/main/kotlin/com/laguku/player/ui/player/NowPlayingView.kt").readText()
-        assertTrue(npSource.contains("background = metadataGlass"))
+        assertFalse(npSource.contains("metadataGlass"))
+        assertFalse(npSource.contains("dockIconGlassFav"))
+        assertFalse(npSource.contains("dockIconGlassQueue"))
+        assertFalse(npSource.contains("abTempoRow"))
+        assertFalse(npSource.contains("private val secondaryDockRow"))
+        assertTrue(npSource.contains("metadataBlock.apply {\n            orientation = LinearLayout.VERTICAL\n            background = null") || npSource.contains("metadataBlock.apply {\r\n            orientation = LinearLayout.VERTICAL\r\n            background = null"))
         assertTrue(npSource.contains("background = qualityBadgeGlass"))
 
         val onTrackChangedBody = npSource.substringAfter("fun onTrackChanged(").substringBefore("private fun triggerTrackNavigation")
@@ -627,7 +632,7 @@ class MotionAndInteractiveUiTest {
     }
 
     @Test
-    fun utilityMenuState_opensClosesAndReportsActiveIndicator() {
+    fun utilityMenuState_opensClosesAndReportsAllFiveActiveIndicators() {
         val state = NowPlayingView.UtilityMenuState()
         assertFalse(state.isOpen)
         state.open()
@@ -635,20 +640,29 @@ class MotionAndInteractiveUiTest {
         state.close()
         assertFalse(state.isOpen)
 
-        assertFalse(NowPlayingView.UtilityMenuState.hasActiveIndicator(dspActive = false, timerActive = false, amoledEnabled = false))
+        assertFalse(NowPlayingView.UtilityMenuState.hasActiveIndicator(dspActive = false, timerActive = false, amoledEnabled = false, abLoopActive = false, customTempoActive = false))
         assertTrue(NowPlayingView.UtilityMenuState.hasActiveIndicator(dspActive = true, timerActive = false, amoledEnabled = false))
         assertTrue(NowPlayingView.UtilityMenuState.hasActiveIndicator(dspActive = false, timerActive = true, amoledEnabled = false))
         assertTrue(NowPlayingView.UtilityMenuState.hasActiveIndicator(dspActive = false, timerActive = false, amoledEnabled = true))
+        assertTrue(NowPlayingView.UtilityMenuState.hasActiveIndicator(dspActive = false, timerActive = false, amoledEnabled = false, abLoopActive = true))
+        assertTrue(NowPlayingView.UtilityMenuState.hasActiveIndicator(dspActive = false, timerActive = false, amoledEnabled = false, customTempoActive = true))
+
+        assertEquals(0.92f, NowPlayingView.UtilityPopoverSpec.INITIAL_SCALE, 0.0001f)
+        assertEquals(0.88f, NowPlayingView.UtilityPopoverSpec.SPRING_DAMPING_RATIO, 0.0001f)
+        assertFalse(NowPlayingView.UtilityPopoverSpec.USES_INNER_GLASS)
+        assertEquals(listOf("AUDIO_LAB", "SLEEP_TIMER", "AMOLED_MODE", "AB_LOOP", "PLAYBACK_SPEED"), NowPlayingView.UtilityPopoverSpec.CONTROLS)
     }
 
     @Test
-    fun nowPlaying_hasSingleUtilityTriggerInsteadOfThreePills() {
+    fun nowPlaying_hasTopRightUtilityTriggerAndPopoverWithZeroInnerGlass() {
         val npSource = File("src/main/kotlin/com/laguku/player/ui/player/NowPlayingView.kt").readText()
         assertFalse(npSource.contains("labPill"))
         assertFalse(npSource.contains("timerPill"))
         assertFalse(npSource.contains("amoledPill"))
         assertTrue(npSource.contains("showUtilitiesMenu"))
         assertTrue(npSource.contains("utilityTrigger"))
+        assertTrue(npSource.contains("topHeaderFrame"))
+        assertTrue(npSource.contains("utilityPopoverCard"))
     }
 
     @Test
@@ -667,6 +681,7 @@ class MotionAndInteractiveUiTest {
         }
 
         assertEquals(80f, NowPlayingView.CoverAuraMath.haloRadius(100f), 0.0001f)
+        assertTrue(NowPlayingView.CoverAuraMath.auraCanvasSizePx(100f) >= 162)
         assertEquals(0, (NowPlayingView.CoverAuraMath.gradientColors().last() ushr 24) and 0xFF)
         assertEquals(0, NowPlayingView.CoverAuraMath.auraPaintAlpha(1f))
         assertEquals(255, NowPlayingView.CoverAuraMath.auraPaintAlpha(0f))

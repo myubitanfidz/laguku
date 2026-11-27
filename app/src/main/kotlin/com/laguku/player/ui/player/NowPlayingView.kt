@@ -468,6 +468,14 @@ class NowPlayingView(
         const val ARTIST_TEXT_COLOR = 0xB8FFFFFF.toInt() // white @ 0.72; view alpha is animated on track change
     }
 
+    object UtilityPopoverSpec {
+        const val INITIAL_SCALE = 0.92f
+        const val SPRING_RESPONSE_MS = 340f
+        const val SPRING_DAMPING_RATIO = 0.88f
+        const val USES_INNER_GLASS = false
+        val CONTROLS = listOf("AUDIO_LAB", "SLEEP_TIMER", "AMOLED_MODE", "AB_LOOP", "PLAYBACK_SPEED")
+    }
+
     class UtilityMenuState {
         var isOpen: Boolean = false
             private set
@@ -484,8 +492,10 @@ class NowPlayingView(
             fun hasActiveIndicator(
                 dspActive: Boolean,
                 timerActive: Boolean,
-                amoledEnabled: Boolean
-            ): Boolean = dspActive || timerActive || amoledEnabled
+                amoledEnabled: Boolean,
+                abLoopActive: Boolean = false,
+                customTempoActive: Boolean = false
+            ): Boolean = dspActive || timerActive || amoledEnabled || abLoopActive || customTempoActive
         }
     }
 
@@ -495,6 +505,9 @@ class NowPlayingView(
         val ALPHAS = PageMotionSpec.COVER_AURA_ALPHA_STOPS
 
         fun haloRadius(coverSizePx: Float): Float = coverSizePx * HALO_SCALE * 0.5f
+
+        fun auraCanvasSizePx(coverSizePx: Float): Int =
+            ceil(coverSizePx * (HALO_SCALE + 0.04f)).toInt().coerceAtLeast(1)
 
         fun alphaAt(t: Float): Float {
             val clamped = t.coerceIn(0f, 1f)
@@ -850,8 +863,9 @@ class NowPlayingView(
     private val ambientMeshView = AmbientMeshBackdropView(context)
     private val contentColumn = LinearLayout(context)
 
-    // Top 50% Display-Only Area
+    // Top 50% Display-Only Area (+ top-right utility trigger)
     private val topDisplayZone = LinearLayout(context)
+    private val topHeaderFrame = FrameLayout(context)
     private val passiveHeader = LinearLayout(context)
     private val albumTitleView = TextView(context)
     private val qualityBadgeView = TextView(context)
@@ -920,32 +934,16 @@ class NowPlayingView(
     // Bottom 50% Control Dock
     private val bottomControlDock = LinearLayout(context)
 
-    // Dock Row 1: Track info + Favorit + Antrean
+    // Dock Row 1: Track info + Favorit + Antrean (zero dark box behind metadata)
     private val dockTrackRow = LinearLayout(context)
     private val metadataBlock = LinearLayout(context)
-    private val metadataGlass = LiquidGlassDrawable(
-        context,
-        MetadataGlassSpec.CORNER_RADIUS_DP,
-        rimWidthDp = MetadataGlassSpec.RIM_WIDTH_DP
-    )
     private val trackTitleView = TextView(context)
     private val trackArtistView = TextView(context)
     private val favoriteButton = ImageButton(context)
     private val queueButton = ImageButton(context)
-    private val dockIconGlassFav = LiquidGlassDrawable(context, 16f)
-    private val dockIconGlassQueue = LiquidGlassDrawable(context, 16f)
 
-    // Dock Row 2: WaveformPillSeekBarView + Compact A-B Loop & Vocal Tempo Strip
+    // Dock Row 2: WaveformPillSeekBarView
     private val seekWaveformView = WaveformPillSeekBarView(context)
-    private val abTempoRow = LinearLayout(context)
-    private val abSetABtn = TextView(context)
-    private val abSetBBtn = TextView(context)
-    private val abResetBtn = TextView(context)
-    private val vocalTempoBtn = TextView(context)
-    private val abSetABg = GradientDrawable()
-    private val abSetBBg = GradientDrawable()
-    private val abResetBg = GradientDrawable()
-    private val vocalTempoBg = GradientDrawable()
 
     // Dock Row 3: 5 Transport Controls + Detached Play Glass Loupe
     private val transportHost = FrameLayout(context)
@@ -961,14 +959,24 @@ class NowPlayingView(
     private val modeScrubPill = InteractiveGlassScrubView(context, 20f)
     private val modeSlotViews = ArrayList<ModeSlotView>(3)
 
-    // Dock Row 5: Single Utility Glass Trigger (Audio Lab, Timer, AMOLED popover)
-    private val secondaryDockRow = LinearLayout(context)
+    // Top-Right Utility Trigger + Origin-Aware Inline Popover
     private val utilityTrigger = FrameLayout(context)
     private val utilityTriggerIcon = ImageView(context)
-    private val utilityTriggerGlass = LiquidGlassDrawable(context, 24f)
+    private val utilityTriggerGlass = LiquidGlassDrawable(context, 22f, rimWidthDp = MetadataGlassSpec.RIM_WIDTH_DP)
     private val utilityDotView = View(context)
     private val utilityDotBg = GradientDrawable().apply { shape = GradientDrawable.OVAL }
     private val utilityMenuState = UtilityMenuState()
+    private val utilityPopoverScrim = FrameLayout(context)
+    private val utilityPopoverCard = LinearLayout(context)
+    private val utilityPopoverGlass = LiquidGlassDrawable(context, 20f, rimWidthDp = MetadataGlassSpec.RIM_WIDTH_DP)
+    private var popoverLabStatusTv: TextView? = null
+    private var popoverTimerStatusTv: TextView? = null
+    private var popoverAmoledStatusTv: TextView? = null
+    private var popoverAbSetATv: TextView? = null
+    private var popoverAbSetBTv: TextView? = null
+    private var popoverAbResetTv: TextView? = null
+    private var popoverSpeedValueTv: TextView? = null
+    private val popoverTimerChips = ArrayList<Pair<Int, TextView>>(4)
 
     // Modal Overlays (Sleep Timer, Antrean/Queue)
     private val modalBackdrop = FrameLayout(context)
@@ -1000,6 +1008,8 @@ class NowPlayingView(
     init {
         isClickable = true
         isFocusable = true
+        clipChildren = false
+        clipToPadding = false
         buildUi()
         applyPalette(palette)
         setDisplayMode(DisplayMode.FULL_COVER, animate = false, syncScrub = true)
@@ -1014,6 +1024,10 @@ class NowPlayingView(
             dp(20),
             bottomInsetPx + dp(14)
         )
+        (utilityPopoverCard.layoutParams as? LayoutParams)?.let { lp ->
+            lp.topMargin = topInsetPx + dp(60)
+            utilityPopoverCard.layoutParams = lp
+        }
     }
 
     fun attachEngine(engine: AudioEngine?) {
@@ -1202,11 +1216,9 @@ class NowPlayingView(
         searchOnlineGlass.setAmoledProgress(amoledProgress)
         tapToSyncEmptyGlass.setAmoledProgress(amoledProgress)
         lyricQuoteGlass.setAmoledProgress(amoledProgress)
-        dockIconGlassFav.setAmoledProgress(amoledProgress)
-        dockIconGlassQueue.setAmoledProgress(amoledProgress)
-        metadataGlass.setAmoledProgress(amoledProgress)
         playPauseGlass.setAmoledProgress(amoledProgress)
         utilityTriggerGlass.setAmoledProgress(amoledProgress)
+        utilityPopoverGlass.setAmoledProgress(amoledProgress)
         modalCardGlass.setAmoledProgress(amoledProgress)
         modeScrubPill.invalidate()
     }
@@ -1234,11 +1246,9 @@ class NowPlayingView(
         searchOnlineGlass.setContinuousTransparency(level)
         tapToSyncEmptyGlass.setContinuousTransparency(level)
         lyricQuoteGlass.setContinuousTransparency(level)
-        dockIconGlassFav.setContinuousTransparency(level)
-        dockIconGlassQueue.setContinuousTransparency(level)
-        metadataGlass.setContinuousTransparency(level)
         playPauseGlass.setContinuousTransparency(level)
         utilityTriggerGlass.setContinuousTransparency(level)
+        utilityPopoverGlass.setContinuousTransparency(level)
         modalCardGlass.setContinuousTransparency(level)
         modeScrubPill.setGlassTransparency(level)
     }
@@ -1251,11 +1261,9 @@ class NowPlayingView(
         searchOnlineGlass.setAccessibilityFlags(flags)
         tapToSyncEmptyGlass.setAccessibilityFlags(flags)
         lyricQuoteGlass.setAccessibilityFlags(flags)
-        dockIconGlassFav.setAccessibilityFlags(flags)
-        dockIconGlassQueue.setAccessibilityFlags(flags)
-        metadataGlass.setAccessibilityFlags(flags)
         playPauseGlass.setAccessibilityFlags(flags)
         utilityTriggerGlass.setAccessibilityFlags(flags)
+        utilityPopoverGlass.setAccessibilityFlags(flags)
         modalCardGlass.setAccessibilityFlags(flags)
         modeScrubPill.setAccessibilityFlags(flags)
     }
@@ -1495,9 +1503,14 @@ class NowPlayingView(
         qualityBadgeView.visibility = View.VISIBLE
     }
 
-    fun isModalOpen(): Boolean = modalBackdrop.visibility == View.VISIBLE
+    fun isModalOpen(): Boolean =
+        modalBackdrop.visibility == View.VISIBLE || utilityPopoverScrim.visibility == View.VISIBLE
 
     fun closeModal() {
+        if (utilityPopoverScrim.visibility == View.VISIBLE) {
+            closeUtilitiesMenu()
+            return
+        }
         utilityMenuState.close()
         if (modalBackdrop.visibility != View.VISIBLE) return
         SpringAnimatorHelper.springDismiss(modalCard, toTranslationY = dp(24).toFloat(), toScale = 0.96f)
@@ -1521,6 +1534,7 @@ class NowPlayingView(
         clearPendingMorphPreDraw()
         SpringAnimatorHelper.cancelSpring(this, CHANNEL_CHROME_MORPH)
         SpringAnimatorHelper.cancelSpring(this, CHANNEL_AMOLED)
+        SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
         SpringAnimatorHelper.cancelSpring(playLoupeView)
         SpringAnimatorHelper.cancelSpring(coverCard, CHANNEL_COVER_DRAG)
         SpringAnimatorHelper.cancelSpring(playPauseButton, CHANNEL_PLAY_DRAG)
@@ -1550,6 +1564,7 @@ class NowPlayingView(
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         )
 
+        buildUtilityPopoverOverlay()
         buildModalOverlay()
     }
 
@@ -1560,10 +1575,15 @@ class NowPlayingView(
         topDisplayZone.clipChildren = false
         topDisplayZone.clipToPadding = false
 
+        topHeaderFrame.apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+
         passiveHeader.apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(12), dp(2), dp(12), dp(6))
+            setPadding(dp(54), dp(2), dp(54), dp(6))
         }
         albumTitleView.apply {
             setTextColor(0xE6FFFFFF.toInt())
@@ -1603,7 +1623,55 @@ class NowPlayingView(
                 topMargin = dp(2)
             }
         )
-        topDisplayZone.addView(passiveHeader, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        val triggerOutline = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                val r = minOf(view.width, view.height) * 0.5f
+                outline.setRoundRect(0, 0, view.width, view.height, r)
+            }
+        }
+        utilityTrigger.apply {
+            background = utilityTriggerGlass
+            elevation = 0f
+            outlineProvider = triggerOutline
+            clipToOutline = true
+            contentDescription = context.getString(R.string.cd_utility_menu)
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT, utilityTriggerGlass)
+            setOnClickListener {
+                if (utilityPopoverScrim.visibility == View.VISIBLE) {
+                    closeUtilitiesMenu()
+                } else {
+                    showUtilitiesMenu()
+                }
+            }
+        }
+        utilityTriggerIcon.apply {
+            setImageResource(R.drawable.ic_tune)
+            imageTintList = ColorStateList.valueOf(0xE6FFFFFF.toInt())
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+        }
+        utilityDotView.apply {
+            background = utilityDotBg
+            visibility = View.GONE
+        }
+        utilityTrigger.addView(utilityTriggerIcon, LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        utilityTrigger.addView(
+            utilityDotView,
+            LayoutParams(dp(7), dp(7), Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(8)
+                marginEnd = dp(8)
+            }
+        )
+
+        topHeaderFrame.addView(
+            passiveHeader,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)
+        )
+        topHeaderFrame.addView(
+            utilityTrigger,
+            LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.END)
+        )
+        topDisplayZone.addView(topHeaderFrame, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         val miniCoverSize = dp(LyricsMorphSpec.MINI_COVER_SIZE_DP.toInt())
         val miniOutline = object : ViewOutlineProvider() {
@@ -1829,16 +1897,27 @@ class NowPlayingView(
         coverCard.addView(coverPlaceholder, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         coverCard.addView(coverImage, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-        coverContainer.addView(coverAuraView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        coverContainer.addView(coverAuraView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
         coverContainer.addView(coverCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
         coverContainer.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
             val avail = minOf(v.width, v.height)
-            if (avail > 0 && (coverCard.layoutParams.width != avail || coverCard.layoutParams.height != avail)) {
-                coverCard.layoutParams = (coverCard.layoutParams as LayoutParams).apply {
-                    width = avail
-                    height = avail
-                    gravity = Gravity.CENTER
+            if (avail > 0) {
+                if (coverCard.layoutParams.width != avail || coverCard.layoutParams.height != avail) {
+                    coverCard.layoutParams = (coverCard.layoutParams as LayoutParams).apply {
+                        width = avail
+                        height = avail
+                        gravity = Gravity.CENTER
+                    }
                 }
+                val auraDim = CoverAuraMath.auraCanvasSizePx(avail.toFloat())
+                if (coverAuraView.layoutParams.width != auraDim || coverAuraView.layoutParams.height != auraDim) {
+                    coverAuraView.layoutParams = (coverAuraView.layoutParams as LayoutParams).apply {
+                        width = auraDim
+                        height = auraDim
+                        gravity = Gravity.CENTER
+                    }
+                }
+                coverAuraView.setCoverSizePx(avail.toFloat())
             }
         }
 
@@ -2385,17 +2464,20 @@ class NowPlayingView(
         bottomControlDock.clipToPadding = false
         bottomControlDock.setPadding(0, dp(4), 0, 0)
 
-        // Dock 1: Track Title & Artist + quick Favorit & Antrean (>= 48dp touch targets)
+        // Dock 1: Track Title & Artist (zero opaque/glass box) + Favorit & Antrean (>= 48dp touch targets)
         dockTrackRow.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            background = null
         }
         metadataBlock.apply {
             orientation = LinearLayout.VERTICAL
-            background = metadataGlass
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = null
+            elevation = 0f
+            setPadding(0, dp(2), dp(8), dp(2))
         }
         trackTitleView.apply {
+            background = null
             setTextColor(0xFFFFFFFF.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, MetadataGlassSpec.TITLE_SIZE_SP)
             typeface = Typeface.create("sans-serif", Typeface.BOLD)
@@ -2403,6 +2485,7 @@ class NowPlayingView(
             ellipsize = TextUtils.TruncateAt.END
         }
         trackArtistView.apply {
+            background = null
             setTextColor(MetadataGlassSpec.ARTIST_TEXT_COLOR)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, MetadataGlassSpec.ARTIST_SIZE_SP)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -2419,7 +2502,7 @@ class NowPlayingView(
 
         favoriteButton.apply {
             setImageResource(R.drawable.ic_favorite_border)
-            background = dockIconGlassFav
+            background = null
             imageTintList = ColorStateList.valueOf(0xFFFFFFFF.toInt())
             contentDescription = context.getString(R.string.cd_favorite)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
@@ -2429,7 +2512,7 @@ class NowPlayingView(
         }
         queueButton.apply {
             setImageResource(R.drawable.ic_queue)
-            background = dockIconGlassQueue
+            background = null
             imageTintList = ColorStateList.valueOf(0xFFFFFFFF.toInt())
             contentDescription = context.getString(R.string.cd_queue)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
@@ -2442,7 +2525,7 @@ class NowPlayingView(
             marginEnd = dp(8)
         })
         dockTrackRow.addView(favoriteButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-            marginEnd = dp(8)
+            marginEnd = dp(4)
         })
         dockTrackRow.addView(queueButton, LinearLayout.LayoutParams(dp(48), dp(48)))
         bottomControlDock.addView(
@@ -2459,48 +2542,9 @@ class NowPlayingView(
         bottomControlDock.addView(
             seekWaveformView,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(6)
+                bottomMargin = dp(10)
             }
         )
-
-        abTempoRow.apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        configureAbTempoChip(abSetABtn, abSetABg, context.getString(R.string.ab_point_a_label)) {
-            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            onSetAbPointA?.invoke()
-        }
-        configureAbTempoChip(abSetBBtn, abSetBBg, context.getString(R.string.ab_point_b_label)) {
-            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            onSetAbPointB?.invoke()
-        }
-        configureAbTempoChip(abResetBtn, abResetBg, context.getString(R.string.ab_reset_label)) {
-            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            onClearAbLoop?.invoke()
-        }
-        configureAbTempoChip(
-            vocalTempoBtn,
-            vocalTempoBg,
-            context.getString(R.string.vocal_tempo_fmt, String.format(java.util.Locale.US, "%.2f", currentVocalTempo))
-        ) {
-            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            val next = InteractiveGlassScrubView.AbLoopAndTempoMath.nextVocalTempo(currentVocalTempo)
-            currentVocalTempo = next
-            updateAbAndTempoUi()
-            onVocalTempoSelected?.invoke(next)
-        }
-        abTempoRow.addView(abSetABtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
-        abTempoRow.addView(abSetBBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
-        abTempoRow.addView(abResetBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
-        abTempoRow.addView(vocalTempoBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
-        bottomControlDock.addView(
-            abTempoRow,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(8)
-            }
-        )
-        updateAbAndTempoUi()
 
         // Dock 3: Main Transport Controls (>= 48dp touch targets) with detached sliding Play glass loupe
         transportHost.apply {
@@ -2743,99 +2787,13 @@ class NowPlayingView(
         }
         bottomControlDock.addView(
             modeScrubPill,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(46)).apply {
-                bottomMargin = dp(8)
-            }
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(48))
         )
-
-        // Dock 5: Single Compact Glass Utility Trigger (Audio Lab, Sleep Timer, AMOLED)
-        secondaryDockRow.apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        utilityTrigger.apply {
-            background = utilityTriggerGlass
-            contentDescription = context.getString(R.string.cd_utility_menu)
-            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
-            setOnClickListener { showUtilitiesMenu() }
-        }
-        utilityTriggerIcon.apply {
-            setImageResource(R.drawable.ic_tune)
-            imageTintList = ColorStateList.valueOf(0xE6FFFFFF.toInt())
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-        }
-        utilityDotView.apply {
-            background = utilityDotBg
-            visibility = View.GONE
-        }
-        utilityTrigger.addView(utilityTriggerIcon, LayoutParams(dp(22), dp(22), Gravity.CENTER))
-        utilityTrigger.addView(
-            utilityDotView,
-            LayoutParams(dp(7), dp(7), Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(9)
-                marginEnd = dp(14)
-            }
-        )
-        secondaryDockRow.addView(utilityTrigger, LinearLayout.LayoutParams(dp(64), dp(48)))
-
-        bottomControlDock.addView(
-            secondaryDockRow,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
-        )
-    }
-
-    private fun configureAbTempoChip(
-        button: TextView,
-        bgDrawable: GradientDrawable,
-        label: String,
-        onClick: () -> Unit
-    ) {
-        bgDrawable.cornerRadius = 14f * density
-        bgDrawable.setColor(LiquidGlassDrawable.LayerTokens.nestedCardColor(isDarkMode = true))
-        button.apply {
-            text = label
-            setTextColor(0xE6FFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            gravity = Gravity.CENTER
-            minimumHeight = dp(48)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            background = bgDrawable
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
-            setOnClickListener { onClick() }
-        }
     }
 
     private fun updateAbAndTempoUi() {
-        val accentTint = (0x3D shl 24) or (palette.accentGlow and 0x00FFFFFF)
-        val idleTint = LiquidGlassDrawable.LayerTokens.nestedCardColor(isDarkMode = true)
-        val hasA = currentAbStartMs != null
-        val hasB = InteractiveGlassScrubView.AbLoopAndTempoMath.isValidAbSpan(
-            currentAbStartMs,
-            currentAbEndMs,
-            currentDurationKnownMs.coerceAtLeast(Long.MAX_VALUE / 2)
-        )
-        val tempoCustom = kotlin.math.abs(currentVocalTempo - 1.00f) > 0.01f
-
-        abSetABg.setColor(if (hasA) accentTint else idleTint)
-        abSetABtn.setTextColor(if (hasA) palette.accentGlow else 0xE6FFFFFF.toInt())
-
-        abSetBBg.setColor(if (hasB) accentTint else idleTint)
-        abSetBBtn.setTextColor(if (hasB) palette.accentGlow else 0xE6FFFFFF.toInt())
-
-        val hasAnyAb = hasA || currentAbEndMs != null
-        abResetBg.setColor(idleTint)
-        abResetBtn.setTextColor(if (hasAnyAb) 0xFFFFFFFF.toInt() else 0x70FFFFFF.toInt())
-        abResetBtn.isEnabled = hasAnyAb
-
-        vocalTempoBg.setColor(if (tempoCustom) accentTint else idleTint)
-        vocalTempoBtn.text = context.getString(
-            R.string.vocal_tempo_fmt,
-            String.format(java.util.Locale.US, "%.2f", currentVocalTempo)
-        )
-        vocalTempoBtn.setTextColor(if (tempoCustom) palette.accentGlow else 0xE6FFFFFF.toInt())
+        updateSecondaryPillStates()
+        refreshUtilityPopoverLiveState()
     }
 
     private fun buildModalOverlay() {
@@ -2925,8 +2883,6 @@ class NowPlayingView(
         coverCard.scaleY = 1f
         dockTrackRow.alpha = 1f
         dockTrackRow.translationY = 0f
-        secondaryDockRow.alpha = 1f
-        secondaryDockRow.translationY = 0f
         bottomControlDock.translationY = 0f
     }
 
@@ -2984,7 +2940,6 @@ class NowPlayingView(
         passiveHeader.visibility = if (chrome.showPassiveHeader) View.VISIBLE else View.GONE
         lyricsMiniHeader.visibility = if (chrome.showMiniHeader) View.VISIBLE else View.GONE
         dockTrackRow.visibility = if (chrome.showDockTrackRow) View.VISIBLE else View.GONE
-        secondaryDockRow.visibility = if (chrome.showSecondaryDockRow) View.VISIBLE else View.GONE
 
         if (morphChrome && isLaidOut) {
             val preDraw = object : ViewTreeObserver.OnPreDrawListener {
@@ -3046,8 +3001,6 @@ class NowPlayingView(
                                 passiveHeader.translationY = -dp(10) * inv
                                 dockTrackRow.alpha = clamped
                                 dockTrackRow.translationY = dp(12) * inv
-                                secondaryDockRow.alpha = clamped
-                                secondaryDockRow.translationY = dp(16) * inv
                             }
                         },
                         onEnd = { resetChromeMorphProperties() }
@@ -3199,10 +3152,18 @@ class NowPlayingView(
             (audioEngine?.getDspConfig()?.crossfeedLevel ?: 0f) > 0.01f
         val remMs = sleepTimerEndElapsedMs - SystemClock.elapsedRealtime()
         val timerActive = remMs > 0L
-        val anyActive = UtilityMenuState.hasActiveIndicator(dspActive, timerActive, amoledEnabled)
+        val abActive = currentAbStartMs != null || currentAbEndMs != null
+        val tempoCustom = abs(currentVocalTempo - 1.00f) > 0.01f
+        val anyActive = UtilityMenuState.hasActiveIndicator(
+            dspActive = dspActive,
+            timerActive = timerActive,
+            amoledEnabled = amoledEnabled,
+            abLoopActive = abActive,
+            customTempoActive = tempoCustom
+        )
         utilityTriggerGlass.setTintProfile(
-            baseFraction = 0.56f,
-            accentFraction = if (anyActive) 0.22f else 0.10f,
+            baseFraction = 0.52f,
+            accentFraction = if (anyActive) 0.24f else 0.12f,
             preferAccentGlow = anyActive
         )
         utilityTriggerIcon.imageTintList = ColorStateList.valueOf(
@@ -3210,6 +3171,7 @@ class NowPlayingView(
         )
         utilityDotBg.setColor(palette.accentGlow)
         utilityDotView.visibility = if (anyActive) View.VISIBLE else View.GONE
+        refreshUtilityPopoverLiveState()
     }
 
     private fun applyPalette(newPalette: CoverPalette) {
@@ -3229,13 +3191,14 @@ class NowPlayingView(
         tapToSyncEmptyGlass.setTintProfile(baseFraction = 0.56f, accentFraction = 0.18f)
         lyricQuoteGlass.setPalette(newPalette)
         lyricQuoteGlass.setTintProfile(baseFraction = 0.72f, accentFraction = 0.35f, preferAccentGlow = true)
-        dockIconGlassFav.setPalette(newPalette)
-        dockIconGlassQueue.setPalette(newPalette)
-        metadataGlass.setPalette(newPalette)
-        metadataGlass.setTintProfile(baseFraction = 0.56f, accentFraction = 0.12f)
         playPauseGlass.setPalette(newPalette)
         modeScrubPill.setPalette(newPalette)
         utilityTriggerGlass.setPalette(newPalette)
+        utilityTriggerGlass.setPureLiquidColor(newPalette.vividPrimary)
+        utilityPopoverGlass.setPalette(newPalette)
+        utilityPopoverGlass.setPureLiquidColor(newPalette.vividPrimary)
+        utilityPopoverGlass.setSurfaceScale(LiquidGlassDrawable.GlassSurfaceScale.LARGE)
+        utilityPopoverGlass.setTintProfile(baseFraction = 0.84f, accentFraction = 0.16f)
         lyricTunerPanelGlass.setSurfaceScale(LiquidGlassDrawable.GlassSurfaceScale.LARGE)
         modalCardGlass.setPalette(newPalette)
         modalCardGlass.setSurfaceScale(LiquidGlassDrawable.GlassSurfaceScale.LARGE)
@@ -3249,7 +3212,6 @@ class NowPlayingView(
         updateFavoriteButton(audioEngine?.getCurrentTrack())
         updateShuffleAndRepeatState()
         updateSecondaryPillStates()
-        updateAbAndTempoUi()
     }
 
     private fun revealModal(
@@ -3266,64 +3228,377 @@ class NowPlayingView(
         )
     }
 
-    private fun showUtilitiesMenu() {
-        modalBody.removeAllViews()
-        modalActionsRow.removeAllViews()
-        modalTitleView.text = context.getString(R.string.utility_menu_title)
-
-        val dspActive = audioEngine?.isTenBandEqEnabled() == true ||
-            (audioEngine?.getDspConfig()?.crossfeedLevel ?: 0f) > 0.01f
-        val remMs = sleepTimerEndElapsedMs - SystemClock.elapsedRealtime()
-        val timerActive = remMs > 0L
-        val timerStatus = if (timerActive) {
-            context.getString(R.string.timer_active_fmt, ceil(remMs / 60_000.0).toInt().coerceAtLeast(1))
-        } else {
-            context.getString(R.string.timer_off)
+    private fun buildUtilityPopoverOverlay() {
+        utilityPopoverScrim.apply {
+            setBackgroundColor(0x3305070B)
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener { closeUtilitiesMenu() }
         }
+        val cardOutline = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, 20f * density)
+            }
+        }
+        utilityPopoverCard.apply {
+            orientation = LinearLayout.VERTICAL
+            background = utilityPopoverGlass
+            elevation = 0f
+            outlineProvider = cardOutline
+            clipToOutline = true
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            isClickable = true
+        }
+        popoverTimerChips.clear()
 
-        val (labRow, _) = createUtilityRow(
+        // 1. Audio Lab row (transparent row inside single glass popover - no glass-on-glass)
+        val (labRow, labStatusTv) = createUtilityRow(
             iconRes = R.drawable.ic_tune,
             label = context.getString(R.string.audio_lab_short),
-            status = context.getString(if (dspActive) R.string.eq_enabled else R.string.eq_disabled),
-            active = dspActive
+            status = context.getString(R.string.eq_disabled),
+            active = false
         ) {
-            closeModal()
+            closeUtilitiesMenu()
             onOpenAudioLab?.invoke()
         }
-        val (timerRow, _) = createUtilityRow(
-            iconRes = R.drawable.ic_timer,
-            label = context.getString(R.string.timer_title),
-            status = timerStatus,
-            active = timerActive
-        ) {
-            showSleepTimerOverlay()
+        popoverLabStatusTv = labStatusTv
+        utilityPopoverCard.addView(labRow)
+        utilityPopoverCard.addView(createPopoverHairline())
+
+        // 2. Sleep Timer section (status + inline duration chips)
+        val timerHeader = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(8), dp(4), dp(4))
         }
-        lateinit var amoledStatusTv: TextView
-        val (amoledRow, createdAmoledStatusTv) = createUtilityRow(
+        val timerIcon = ImageView(context).apply {
+            setImageResource(R.drawable.ic_timer)
+            imageTintList = ColorStateList.valueOf(0xE6FFFFFF.toInt())
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+        }
+        val timerLabel = TextView(context).apply {
+            text = context.getString(R.string.timer_title)
+            setTextColor(0xFFFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        val timerStatusTv = TextView(context).apply {
+            setTextColor(0xB8FFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            fontFeatureSettings = "tnum"
+        }
+        popoverTimerStatusTv = timerStatusTv
+        timerHeader.addView(timerIcon, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(10) })
+        timerHeader.addView(timerLabel, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        timerHeader.addView(timerStatusTv)
+        utilityPopoverCard.addView(timerHeader)
+
+        val timerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        val timerDurations = listOf(0 to "Off", 15 to "15m", 30 to "30m", 60 to "60m")
+        for ((idx, pair) in timerDurations.withIndex()) {
+            val (minutes, chipLabel) = pair
+            val chip = createPopoverInlineChip(chipLabel) {
+                val eng = audioEngine
+                mainHandler.removeCallbacks(sleepDisplayTicker)
+                if (minutes <= 0) {
+                    sleepTimerEndElapsedMs = 0L
+                    eng?.cancelSleepTimer()
+                } else {
+                    val durationMs = minutes * 60_000L
+                    sleepTimerEndElapsedMs = SystemClock.elapsedRealtime() + durationMs
+                    eng?.startSleepTimer(durationMs)
+                    mainHandler.post(sleepDisplayTicker)
+                }
+                updateSecondaryPillStates()
+            }
+            popoverTimerChips.add(minutes to chip)
+            timerRow.addView(
+                chip,
+                LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                    if (idx < timerDurations.lastIndex) marginEnd = dp(4)
+                }
+            )
+        }
+        utilityPopoverCard.addView(timerRow)
+        utilityPopoverCard.addView(createPopoverHairline())
+
+        // 3. AMOLED Mode toggle row
+        val (amoledRow, amoledStatusTv) = createUtilityRow(
             iconRes = R.drawable.ic_night,
             label = context.getString(R.string.shortcut_amoled_short),
-            status = context.getString(if (amoledEnabled) R.string.eq_enabled else R.string.eq_disabled),
+            status = context.getString(R.string.eq_disabled),
             active = amoledEnabled
         ) {
             onToggleAmoled?.invoke()
-            amoledStatusTv.text = context.getString(if (amoledEnabled) R.string.eq_enabled else R.string.eq_disabled)
-            amoledStatusTv.setTextColor(if (amoledEnabled) palette.accentGlow else 0xB8FFFFFF.toInt())
+            refreshUtilityPopoverLiveState()
         }
-        amoledStatusTv = createdAmoledStatusTv
+        popoverAmoledStatusTv = amoledStatusTv
+        utilityPopoverCard.addView(amoledRow)
+        utilityPopoverCard.addView(createPopoverHairline())
 
-        val rowLp = { LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) } }
-        modalBody.addView(labRow, rowLp())
-        modalBody.addView(timerRow, rowLp())
-        modalBody.addView(amoledRow, rowLp())
-        modalActionsRow.addView(createModalActionButton(context.getString(R.string.eq_close)) { closeModal() })
+        // 4. A-B Loop inline row
+        val abTitle = TextView(context).apply {
+            text = context.getString(R.string.ab_loop_title)
+            setTextColor(0xFFFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(4), dp(8), dp(4), dp(4))
+        }
+        utilityPopoverCard.addView(abTitle)
+        val abRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        val setABtn = createPopoverInlineChip(context.getString(R.string.ab_point_a_label)) {
+            onSetAbPointA?.invoke()
+            refreshUtilityPopoverLiveState()
+        }
+        val setBBtn = createPopoverInlineChip(context.getString(R.string.ab_point_b_label)) {
+            onSetAbPointB?.invoke()
+            refreshUtilityPopoverLiveState()
+        }
+        val resetAbBtn = createPopoverInlineChip(context.getString(R.string.ab_reset_label)) {
+            onClearAbLoop?.invoke()
+            refreshUtilityPopoverLiveState()
+        }
+        popoverAbSetATv = setABtn
+        popoverAbSetBTv = setBBtn
+        popoverAbResetTv = resetAbBtn
+        abRow.addView(setABtn, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(4) })
+        abRow.addView(setBBtn, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(4) })
+        abRow.addView(resetAbBtn, LinearLayout.LayoutParams(0, dp(40), 1f))
+        utilityPopoverCard.addView(abRow)
+        utilityPopoverCard.addView(createPopoverHairline())
 
+        // 5. Playback Speed inline row
+        val speedRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            setPadding(dp(4), dp(6), dp(4), dp(2))
+        }
+        val speedLabel = TextView(context).apply {
+            text = context.getString(R.string.playback_speed_label)
+            setTextColor(0xFFFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val speedDownBtn = createPopoverInlineChip("-") { stepPopoverVocalTempo(-1) }
+        val speedValTv = createPopoverInlineChip("1.00x") {
+            val next = InteractiveGlassScrubView.AbLoopAndTempoMath.nextVocalTempo(currentVocalTempo)
+            applyPopoverVocalTempo(next)
+        }
+        val speedUpBtn = createPopoverInlineChip("+") { stepPopoverVocalTempo(1) }
+        popoverSpeedValueTv = speedValTv
+        speedRow.addView(speedLabel, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        speedRow.addView(speedDownBtn, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(4) })
+        speedRow.addView(speedValTv, LinearLayout.LayoutParams(dp(56), dp(40)).apply { marginEnd = dp(4) })
+        speedRow.addView(speedUpBtn, LinearLayout.LayoutParams(dp(40), dp(40)))
+        utilityPopoverCard.addView(speedRow)
+
+        utilityPopoverScrim.addView(
+            utilityPopoverCard,
+            LayoutParams(dp(288), LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                topMargin = topInsetPx + dp(60)
+                marginEnd = dp(16)
+            }
+        )
+        addView(utilityPopoverScrim, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+    }
+
+    private fun createPopoverHairline(): View {
+        val h = (0.5f * density).toInt().coerceAtLeast(1)
+        return View(context).apply {
+            setBackgroundColor(LiquidGlassDrawable.LayerTokens.DARK_HAIRLINE)
+            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, h).apply {
+                marginStart = dp(4)
+                marginEnd = dp(4)
+            }
+        }
+    }
+
+    private fun createPopoverInlineChip(label: String, onClick: () -> Unit): TextView {
+        return TextView(context).apply {
+            text = label
+            setTextColor(0xE6FFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            fontFeatureSettings = "tnum"
+            gravity = Gravity.CENTER
+            background = null
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun stepPopoverVocalTempo(deltaIndex: Int) {
+        val tempos = InteractiveGlassScrubView.AbLoopAndTempoMath.SUPPORTED_VOCAL_TEMPOS
+        val cur = InteractiveGlassScrubView.AbLoopAndTempoMath.normalizeVocalTempo(currentVocalTempo)
+        val idx = tempos.indexOfFirst { abs(it - cur) < 0.01f }.coerceAtLeast(0)
+        val nextIdx = (idx + deltaIndex).coerceIn(0, tempos.lastIndex)
+        applyPopoverVocalTempo(tempos[nextIdx])
+    }
+
+    private fun applyPopoverVocalTempo(speed: Float) {
+        currentVocalTempo = InteractiveGlassScrubView.AbLoopAndTempoMath.normalizeVocalTempo(speed)
+        updateSecondaryPillStates()
+        onVocalTempoSelected?.invoke(currentVocalTempo)
+    }
+
+    private fun refreshUtilityPopoverLiveState() {
+        val dspActive = audioEngine?.isTenBandEqEnabled() == true ||
+            (audioEngine?.getDspConfig()?.crossfeedLevel ?: 0f) > 0.01f
+        popoverLabStatusTv?.apply {
+            text = context.getString(if (dspActive) R.string.eq_enabled else R.string.eq_disabled)
+            setTextColor(if (dspActive) palette.accentGlow else 0xB8FFFFFF.toInt())
+        }
+
+        val remMs = sleepTimerEndElapsedMs - SystemClock.elapsedRealtime()
+        val timerActive = remMs > 0L
+        popoverTimerStatusTv?.apply {
+            text = if (timerActive) {
+                context.getString(R.string.timer_active_fmt, ceil(remMs / 60_000.0).toInt().coerceAtLeast(1))
+            } else {
+                context.getString(R.string.timer_off)
+            }
+            setTextColor(if (timerActive) palette.accentGlow else 0xB8FFFFFF.toInt())
+        }
+        for ((minutes, chip) in popoverTimerChips) {
+            val isOffSelected = minutes == 0 && !timerActive
+            chip.setTextColor(if (isOffSelected) palette.accentGlow else 0xE6FFFFFF.toInt())
+        }
+
+        popoverAmoledStatusTv?.apply {
+            text = context.getString(if (amoledEnabled) R.string.eq_enabled else R.string.eq_disabled)
+            setTextColor(if (amoledEnabled) palette.accentGlow else 0xB8FFFFFF.toInt())
+        }
+
+        val hasA = currentAbStartMs != null
+        val hasB = InteractiveGlassScrubView.AbLoopAndTempoMath.isValidAbSpan(
+            currentAbStartMs,
+            currentAbEndMs,
+            currentDurationKnownMs.coerceAtLeast(Long.MAX_VALUE / 2)
+        )
+        val hasAnyAb = hasA || currentAbEndMs != null
+        popoverAbSetATv?.setTextColor(if (hasA) palette.accentGlow else 0xE6FFFFFF.toInt())
+        popoverAbSetBTv?.setTextColor(if (hasB) palette.accentGlow else 0xE6FFFFFF.toInt())
+        popoverAbResetTv?.apply {
+            isEnabled = hasAnyAb
+            setTextColor(if (hasAnyAb) 0xFFFFFFFF.toInt() else 0x66FFFFFF)
+        }
+
+        val tempoCustom = abs(currentVocalTempo - 1.00f) > 0.01f
+        popoverSpeedValueTv?.apply {
+            text = context.getString(
+                R.string.vocal_tempo_fmt,
+                String.format(java.util.Locale.US, "%.2f", currentVocalTempo)
+            )
+            setTextColor(if (tempoCustom) palette.accentGlow else 0xE6FFFFFF.toInt())
+        }
+    }
+
+    private fun showUtilitiesMenu() {
+        refreshUtilityPopoverLiveState()
         utilityMenuState.open()
-        val profile = if (SpringAnimatorHelper.isReducedMotionEnabled(context)) {
-            SpringAnimatorHelper.SPRING_REDUCED_MOTION
-        } else {
-            SpringAnimatorHelper.SPRING_SNAPPY
+        SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
+        utilityPopoverScrim.visibility = View.VISIBLE
+        val cardW = (utilityPopoverCard.width.takeIf { it > 0 } ?: dp(288)).toFloat()
+        utilityPopoverCard.pivotX = (cardW - dp(22)).coerceAtLeast(0f)
+        utilityPopoverCard.pivotY = 0f
+
+        val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
+        if (!hostActive || reduced) {
+            utilityPopoverScrim.alpha = 1f
+            utilityPopoverCard.alpha = 1f
+            utilityPopoverCard.scaleX = 1f
+            utilityPopoverCard.scaleY = 1f
+            utilityPopoverGlass.setMaterializationProgress(1f)
+            return
         }
-        revealModal(stiffness = profile.stiffness, dampingRatio = profile.dampingRatio)
+        val fromScale = UtilityPopoverSpec.INITIAL_SCALE
+        utilityPopoverScrim.alpha = 0f
+        utilityPopoverCard.alpha = 0f
+        utilityPopoverCard.scaleX = fromScale
+        utilityPopoverCard.scaleY = fromScale
+        utilityPopoverGlass.setMaterializationProgress(0.05f)
+        val smooth = SpringAnimatorHelper.SPRING_SMOOTH
+        SpringAnimatorHelper.animateSpring(
+            key = utilityPopoverCard,
+            start = 0f,
+            target = 1f,
+            stiffness = smooth.stiffness,
+            dampingRatio = smooth.dampingRatio,
+            channel = CHANNEL_POPOVER,
+            onUpdate = { p ->
+                val clamped = p.coerceIn(0f, 1f)
+                val s = fromScale + (1f - fromScale) * p
+                utilityPopoverCard.scaleX = s
+                utilityPopoverCard.scaleY = s
+                utilityPopoverCard.alpha = clamped
+                utilityPopoverScrim.alpha = clamped
+                utilityPopoverGlass.setMaterializationProgress(clamped.coerceAtLeast(0.05f))
+            },
+            onEnd = {
+                utilityPopoverGlass.setMaterializationProgress(1f)
+                utilityPopoverCard.alpha = 1f
+                utilityPopoverScrim.alpha = 1f
+            }
+        )
+    }
+
+    private fun closeUtilitiesMenu() {
+        utilityMenuState.close()
+        if (utilityPopoverScrim.visibility != View.VISIBLE) return
+        SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
+        val cardW = (utilityPopoverCard.width.takeIf { it > 0 } ?: dp(288)).toFloat()
+        utilityPopoverCard.pivotX = (cardW - dp(22)).coerceAtLeast(0f)
+        utilityPopoverCard.pivotY = 0f
+
+        val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
+        if (!hostActive || reduced) {
+            utilityPopoverScrim.visibility = View.GONE
+            utilityPopoverCard.scaleX = 1f
+            utilityPopoverCard.scaleY = 1f
+            utilityPopoverCard.alpha = 1f
+            utilityPopoverGlass.setMaterializationProgress(1f)
+            return
+        }
+        val toScale = UtilityPopoverSpec.INITIAL_SCALE
+        val startScale = utilityPopoverCard.scaleX
+        val smooth = SpringAnimatorHelper.SPRING_SMOOTH
+        SpringAnimatorHelper.animateSpring(
+            key = utilityPopoverCard,
+            start = 0f,
+            target = 1f,
+            stiffness = smooth.stiffness,
+            dampingRatio = smooth.dampingRatio,
+            channel = CHANNEL_POPOVER,
+            onUpdate = { p ->
+                val clamped = p.coerceIn(0f, 1f)
+                val s = startScale + (toScale - startScale) * p
+                utilityPopoverCard.scaleX = s
+                utilityPopoverCard.scaleY = s
+                utilityPopoverCard.alpha = 1f - clamped
+                utilityPopoverScrim.alpha = 1f - clamped
+                utilityPopoverGlass.setMaterializationProgress((1f - clamped).coerceAtLeast(0.05f))
+            },
+            onEnd = {
+                utilityPopoverScrim.visibility = View.GONE
+                utilityPopoverCard.scaleX = 1f
+                utilityPopoverCard.scaleY = 1f
+                utilityPopoverCard.alpha = 1f
+                utilityPopoverScrim.alpha = 1f
+                utilityPopoverGlass.setMaterializationProgress(1f)
+            }
+        )
     }
 
     private fun createUtilityRow(
@@ -3336,12 +3611,9 @@ class NowPlayingView(
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(56)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            background = GradientDrawable().apply {
-                setColor(LiquidGlassDrawable.LayerTokens.nestedCardColor(isDarkMode = true))
-                cornerRadius = 16f * density
-            }
+            minimumHeight = dp(48)
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+            background = null
             LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.WIDE)
             setOnClickListener { onClick() }
         }
@@ -3353,7 +3625,7 @@ class NowPlayingView(
         val labelTv = TextView(context).apply {
             text = label
             setTextColor(0xFFFFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -3361,11 +3633,11 @@ class NowPlayingView(
         val statusTv = TextView(context).apply {
             text = status
             setTextColor(if (active) palette.accentGlow else 0xB8FFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 1
         }
-        row.addView(icon, LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(12) })
+        row.addView(icon, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(10) })
         row.addView(labelTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
         row.addView(statusTv, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         return row to statusTv
@@ -3424,73 +3696,6 @@ class NowPlayingView(
             queueRv.adapter = qAdapter
             val maxH = (resources.displayMetrics.heightPixels * 0.44f).toInt()
             modalBody.addView(queueRv, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, maxH))
-        }
-
-        modalActionsRow.addView(createModalActionButton(context.getString(R.string.eq_close)) { closeModal() })
-        revealModal()
-    }
-
-    private fun showSleepTimerOverlay() {
-        utilityMenuState.close()
-        val eng = audioEngine ?: return
-        modalBody.removeAllViews()
-        modalActionsRow.removeAllViews()
-        modalTitleView.text = context.getString(R.string.timer_title)
-
-        val remainingMs = sleepTimerEndElapsedMs - SystemClock.elapsedRealtime()
-        if (remainingMs > 0L) {
-            val mins = ceil(remainingMs / 60_000.0).toInt().coerceAtLeast(1)
-            val statusTv = TextView(context).apply {
-                text = context.getString(R.string.timer_active_fmt, mins)
-                setTextColor(palette.accentGlow)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setPadding(0, 0, 0, dp(10))
-            }
-            modalBody.addView(statusTv)
-        }
-
-        val options = listOf(
-            0 to context.getString(R.string.timer_off),
-            15 to context.getString(R.string.timer_15_min),
-            30 to context.getString(R.string.timer_30_min),
-            45 to context.getString(R.string.timer_45_min),
-            60 to context.getString(R.string.timer_60_min)
-        )
-        for ((minutes, label) in options) {
-            val pill = TextView(context).apply {
-                text = label
-                setTextColor(0xFFFFFFFF.toInt())
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                minimumHeight = dp(48)
-                gravity = Gravity.CENTER_VERTICAL
-                background = GradientDrawable().apply {
-                    setColor(LiquidGlassDrawable.LayerTokens.nestedCardColor(isDarkMode = true))
-                    cornerRadius = 16f * density
-                }
-                setPadding(dp(16), dp(12), dp(16), dp(12))
-                LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.WIDE)
-                setOnClickListener {
-                    mainHandler.removeCallbacks(sleepDisplayTicker)
-                    if (minutes <= 0) {
-                        sleepTimerEndElapsedMs = 0L
-                        eng.cancelSleepTimer()
-                    } else {
-                        val durationMs = minutes * 60_000L
-                        sleepTimerEndElapsedMs = SystemClock.elapsedRealtime() + durationMs
-                        eng.startSleepTimer(durationMs)
-                        mainHandler.post(sleepDisplayTicker)
-                    }
-                    updateSecondaryPillStates()
-                    closeModal()
-                }
-            }
-            modalBody.addView(
-                pill,
-                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(8)
-                }
-            )
         }
 
         modalActionsRow.addView(createModalActionButton(context.getString(R.string.eq_close)) { closeModal() })
@@ -3868,6 +4073,7 @@ class NowPlayingView(
         private var cx: Float = 0f
         private var cy: Float = 0f
         private var radius: Float = 0f
+        private var coverSizePx: Float = 0f
         private var auraColor: Int = 0
 
         init {
@@ -3891,9 +4097,26 @@ class NowPlayingView(
             invalidate()
         }
 
+        fun setCoverSizePx(sizePx: Float) {
+            if (sizePx <= 0f || coverSizePx == sizePx) return
+            coverSizePx = sizePx
+            updateHaloGeometry(width, height)
+            invalidate()
+        }
+
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
-            radius = CoverAuraMath.haloRadius(min(w, h).toFloat())
+            updateHaloGeometry(w, h)
+        }
+
+        private fun updateHaloGeometry(w: Int, h: Int) {
+            if (w <= 0 || h <= 0) return
+            val effectiveCover = if (coverSizePx > 0f) {
+                coverSizePx
+            } else {
+                min(w, h) / CoverAuraMath.HALO_SCALE
+            }
+            radius = CoverAuraMath.haloRadius(effectiveCover)
             cx = w * 0.5f
             cy = h * 0.5f
             if (radius > 0f) {
@@ -3979,5 +4202,6 @@ class NowPlayingView(
         const val CHANNEL_ARTIST_SLIDE = 23
         const val CHANNEL_CHROME_MORPH = 24
         const val CHANNEL_COVER_DRAG = 25
+        const val CHANNEL_POPOVER = 27
     }
 }

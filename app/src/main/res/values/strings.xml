@@ -131,4 +131,6 @@
     <string name="ab_point_b_label">Set B</string>
     <string name="ab_reset_label">Reset AB</string>
     <string name="vocal_tempo_fmt">%1$s×</string>
+    <string name="ab_loop_title">A-B Loop</string>
+    <string name="playback_speed_label">Kecepatan Pemutaran</string>
 </resources>
