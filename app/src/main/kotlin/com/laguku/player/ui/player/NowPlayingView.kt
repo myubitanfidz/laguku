@@ -1127,7 +1127,9 @@ class NowPlayingView(
         vinylDiscView.setHostActive(active)
         if (!active) {
             modeScrubPill.cancelActiveInteractions()
+            seekWaveformView.cancelActiveAnimations()
             SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
+            SpringAnimatorHelper.cancelSpring(this, CHANNEL_POPOVER)
             SpringAnimatorHelper.cancelSpring(playLoupeView)
             SpringAnimatorHelper.cancelSpring(coverCard, CHANNEL_COVER_DRAG)
             playLoupeView.translationX = 0f
@@ -2607,9 +2609,11 @@ class NowPlayingView(
                         SpringAnimatorHelper.cancelSpring(playLoupeView, CHANNEL_PLAY_DRAG)
                         val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
                         v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        animatePlayLoupeScale(
-                            if (reduced) 1f else SpringAnimatorHelper.GelPhysicsMath.ACTIVE_LIFT_SCALE,
-                            bouncy = false
+                        animatePlayLoupeDeform(
+                            targetScaleX = if (reduced) 1f else LiquidGlassPressAnimator.COMPACT_PRESS_SCALE_X,
+                            targetScaleY = if (reduced) 1f else LiquidGlassPressAnimator.COMPACT_PRESS_SCALE_Y,
+                            bouncy = false,
+                            pressPhase = true
                         )
                         playPauseGlass.setMotionState(0f, touchActive = true)
                         playPauseGlass.setPressState(1f, event.x, event.y)
@@ -2628,6 +2632,8 @@ class NowPlayingView(
                         if (!isPlayDragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                             if (abs(dx) >= abs(dy)) {
                                 isPlayDragging = true
+                                val lift = if (reduced) 1f else SpringAnimatorHelper.GelPhysicsMath.ACTIVE_LIFT_SCALE
+                                animatePlayLoupeDeform(lift, lift, bouncy = false, pressPhase = false)
                             } else {
                                 v.parent?.requestDisallowInterceptTouchEvent(false)
                             }
@@ -2676,7 +2682,7 @@ class NowPlayingView(
                         playPauseGlass.setGelDeformation(1f, 1f)
                         playPauseGlass.setFingertipIllumination(event.x, event.y, 0f)
                         SpringAnimatorHelper.broadcastNeighborLightBleed(playLoupeView, event.x, event.y, active = false)
-                        animatePlayLoupeScale(1f, bouncy = wasDrag && !isCancel)
+                        animatePlayLoupeDeform(1f, 1f, bouncy = wasDrag && !isCancel, pressPhase = false)
 
                         val triggerDir = playLoupeController.onTouchUp(wasDrag, isCancel)
                         v.translationX = playLoupeController.iconTranslationX
@@ -3659,23 +3665,42 @@ class NowPlayingView(
         }
     }
 
-    private fun animatePlayLoupeScale(targetScale: Float, bouncy: Boolean = false) {
-        val profile = when {
-            SpringAnimatorHelper.isReducedMotionEnabled(context) -> SpringAnimatorHelper.SPRING_REDUCED_MOTION
-            bouncy -> SpringAnimatorHelper.SPRING_BOUNCY
-            else -> SpringAnimatorHelper.SPRING_SNAPPY
+    private fun animatePlayLoupeDeform(
+        targetScaleX: Float,
+        targetScaleY: Float,
+        bouncy: Boolean = false,
+        pressPhase: Boolean = false
+    ) {
+        val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
+        val stiffness = when {
+            reduced -> SpringAnimatorHelper.SPRING_REDUCED_MOTION.stiffness
+            pressPhase -> LiquidGlassPressAnimator.PRESS_STIFFNESS
+            bouncy -> SpringAnimatorHelper.SPRING_BOUNCY.stiffness
+            else -> LiquidGlassPressAnimator.RELEASE_STIFFNESS
+        }
+        val dampingRatio = when {
+            reduced -> SpringAnimatorHelper.SPRING_REDUCED_MOTION.dampingRatio
+            pressPhase -> LiquidGlassPressAnimator.PRESS_DAMPING_RATIO
+            bouncy -> SpringAnimatorHelper.SPRING_BOUNCY.dampingRatio
+            else -> LiquidGlassPressAnimator.RELEASE_DAMPING_RATIO
         }
         SpringAnimatorHelper.animateSpring(
             key = playLoupeView,
             start = playLoupeView.scaleX,
-            target = targetScale,
-            stiffness = profile.stiffness,
-            dampingRatio = profile.dampingRatio,
+            target = targetScaleX,
+            stiffness = stiffness,
+            dampingRatio = dampingRatio,
             channel = 0,
-            onUpdate = { s ->
-                playLoupeView.scaleX = s
-                playLoupeView.scaleY = s
-            }
+            onUpdate = { sx -> playLoupeView.scaleX = sx }
+        )
+        SpringAnimatorHelper.animateSpring(
+            key = playLoupeView,
+            start = playLoupeView.scaleY,
+            target = targetScaleY,
+            stiffness = stiffness,
+            dampingRatio = dampingRatio,
+            channel = CHANNEL_PLAY_SCALE_Y,
+            onUpdate = { sy -> playLoupeView.scaleY = sy }
         )
     }
 
@@ -3812,6 +3837,10 @@ class NowPlayingView(
             row.addView(delBtn)
 
             val holder = VH(row, title, artist, upBtn, downBtn, delBtn)
+            LiquidGlassPressAnimator.attach(textCol, LiquidGlassPressAnimator.PressStyle.WIDE)
+            LiquidGlassPressAnimator.attach(upBtn, LiquidGlassPressAnimator.PressStyle.COMPACT)
+            LiquidGlassPressAnimator.attach(downBtn, LiquidGlassPressAnimator.PressStyle.COMPACT)
+            LiquidGlassPressAnimator.attach(delBtn, LiquidGlassPressAnimator.PressStyle.COMPACT)
             textCol.setOnClickListener {
                 val pos = holder.bindingAdapterPosition
                 if (pos in items.indices) onSelect(pos)
@@ -4186,5 +4215,6 @@ class NowPlayingView(
         const val CHANNEL_COVER_DRAG = 25
         const val CHANNEL_POPOVER = 27
         const val CHANNEL_MODE_MORPH = 28
+        const val CHANNEL_PLAY_SCALE_Y = 29
     }
 }

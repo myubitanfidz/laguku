@@ -19,6 +19,7 @@ import com.laguku.player.model.CoverPalette
 import com.laguku.player.model.Track
 import com.laguku.player.ui.glass.CoverPaletteExtractor
 import com.laguku.player.ui.glass.LiquidGlassDrawable
+import com.laguku.player.ui.motion.LiquidGlassPressAnimator
 import com.laguku.player.ui.motion.SpringAnimatorHelper
 
 /**
@@ -216,7 +217,7 @@ class TapToSyncSheetView(
             gravity = Gravity.CENTER
             minimumHeight = dp(50)
             background = startSyncBg
-            SpringAnimatorHelper.attachPressFeedback(this)
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.WIDE)
             setOnClickListener {
                 session.loadRawLyrics(rawLyricsEdit.text?.toString().orEmpty())
                 if (session.getTotalCount() > 0) {
@@ -275,7 +276,7 @@ class TapToSyncSheetView(
             gravity = Gravity.CENTER
             minimumHeight = dp(58)
             background = tapStampBg
-            SpringAnimatorHelper.attachPressFeedback(this)
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.WIDE)
             setOnClickListener { view ->
                 val posMs = audioEngine?.getCurrentPositionMs() ?: 0L
                 if (session.stampNextLine(posMs) != null) {
@@ -319,7 +320,7 @@ class TapToSyncSheetView(
             gravity = Gravity.CENTER
             minimumHeight = dp(48)
             background = saveLrcBg
-            SpringAnimatorHelper.attachPressFeedback(this)
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.WIDE)
             setOnClickListener {
                 val track = currentTrack ?: return@setOnClickListener
                 val lrc = session.buildLrcContent()
@@ -372,7 +373,7 @@ class TapToSyncSheetView(
                 setColor(0x1EFFFFFF)
                 cornerRadius = 14f * density
             }
-            SpringAnimatorHelper.attachPressFeedback(this)
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
             setOnClickListener { onClick() }
         }
     }
@@ -390,7 +391,7 @@ class TapToSyncSheetView(
                 cornerRadius = 14f * density
             }
             setPadding(dp(14), dp(8), dp(14), dp(8))
-            SpringAnimatorHelper.attachPressFeedback(this)
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
             setOnClickListener { onClick() }
         }
     }

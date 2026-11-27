@@ -17,6 +17,7 @@ import com.laguku.player.data.ListeningInsights
 import com.laguku.player.model.CoverPalette
 import com.laguku.player.ui.glass.CoverPaletteExtractor
 import com.laguku.player.ui.glass.LiquidGlassDrawable
+import com.laguku.player.ui.motion.LiquidGlassPressAnimator
 import com.laguku.player.ui.motion.SpringAnimatorHelper
 
 /**
@@ -195,7 +196,7 @@ class InsightsSheetView(
                 cornerRadius = 14f * density
             }
             setPadding(dp(14), dp(8), dp(14), dp(8))
-            SpringAnimatorHelper.attachPressFeedback(this)
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
             setOnClickListener { onDismiss() }
         }
         headerRow.addView(titleTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))

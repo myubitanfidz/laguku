@@ -8,6 +8,9 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -30,6 +33,7 @@ import com.laguku.player.service.ActiveOutputRoute
 import com.laguku.player.service.BluetoothSettings
 import com.laguku.player.ui.glass.CoverPaletteExtractor
 import com.laguku.player.ui.glass.LiquidGlassDrawable
+import com.laguku.player.ui.motion.LiquidGlassPressAnimator
 import com.laguku.player.ui.motion.SpringAnimatorHelper
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -158,7 +162,7 @@ class AudioLabSheetView(
                 cornerRadius = 14f * density
             }
             setPadding(dp(14), dp(8), dp(14), dp(8))
-            SpringAnimatorHelper.attachPressFeedback(this)
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
             setOnClickListener { onDismiss() }
         }
         headerRow.addView(titleTv, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
@@ -191,7 +195,7 @@ class AudioLabSheetView(
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setPadding(dp(8), dp(8), dp(8), dp(8))
-                SpringAnimatorHelper.attachPressFeedback(this)
+                LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
                 setOnClickListener {
                     activeTab = tab
                     updateTabVisuals()
@@ -274,7 +278,7 @@ class AudioLabSheetView(
                     cornerRadius = 14f * density
                 }
                 setPadding(dp(12), dp(6), dp(12), dp(6))
-                SpringAnimatorHelper.attachPressFeedback(this)
+                LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
                 setOnClickListener {
                     val preset = TenBandBiquadEq.PRESETS[presetName] ?: return@setOnClickListener
                     dspConfig = dspConfig.copy(eqEnabled = true, eqBandsDb = preset.copyOf())
@@ -597,7 +601,7 @@ class AudioLabSheetView(
                 cornerRadius = 16f * density
             }
             setPadding(dp(12), dp(8), dp(12), dp(8))
-            SpringAnimatorHelper.attachPressFeedback(this)
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
             setOnClickListener { onClick() }
         }
     }
@@ -642,6 +646,16 @@ class AudioLabSheetView(
         private val density = resources.displayMetrics.density
         private var currentDb: Float = 0f
         private var lastDetentSign: Int = 0
+        private var thumbScaleX: Float = 1f
+        private var thumbScaleY: Float = 1f
+        private var lastTouchY: Float = 0f
+        private var lastTouchMs: Long = 0L
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val idleDecayRunnable = Runnable {
+            val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
+            val restScale = if (reduced) 1f else WaveformPillSeekBarView.ElasticThumbMath.ACTIVE_LIFT_SCALE
+            animateThumbElasticity(restScale, restScale, bouncy = true)
+        }
 
         private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -695,8 +709,50 @@ class AudioLabSheetView(
         }
 
         override fun onDetachedFromWindow() {
-            SpringAnimatorHelper.cancelSpring(this, 1)
+            mainHandler.removeCallbacks(idleDecayRunnable)
+            SpringAnimatorHelper.cancelSpring(this, CHANNEL_DB)
+            SpringAnimatorHelper.cancelSpring(this, CHANNEL_ELASTIC_X)
+            SpringAnimatorHelper.cancelSpring(this, CHANNEL_ELASTIC_Y)
             super.onDetachedFromWindow()
+        }
+
+        private fun animateThumbElasticity(targetX: Float, targetY: Float, bouncy: Boolean) {
+            val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
+            if (reduced) {
+                SpringAnimatorHelper.cancelSpring(this, CHANNEL_ELASTIC_X)
+                SpringAnimatorHelper.cancelSpring(this, CHANNEL_ELASTIC_Y)
+                thumbScaleX = 1f
+                thumbScaleY = 1f
+                invalidate()
+                return
+            }
+            val profile = if (bouncy) SpringAnimatorHelper.SPRING_BOUNCY else SpringAnimatorHelper.SPRING_SNAPPY
+            SpringAnimatorHelper.animateSpring(
+                key = this,
+                start = thumbScaleX,
+                target = targetX,
+                stiffness = profile.stiffness,
+                dampingRatio = profile.dampingRatio,
+                valueThreshold = 0.002f,
+                channel = CHANNEL_ELASTIC_X,
+                onUpdate = { sx ->
+                    thumbScaleX = sx
+                    invalidate()
+                }
+            )
+            SpringAnimatorHelper.animateSpring(
+                key = this,
+                start = thumbScaleY,
+                target = targetY,
+                stiffness = profile.stiffness,
+                dampingRatio = profile.dampingRatio,
+                valueThreshold = 0.002f,
+                channel = CHANNEL_ELASTIC_Y,
+                onUpdate = { sy ->
+                    thumbScaleY = sy
+                    invalidate()
+                }
+            )
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -726,8 +782,8 @@ class AudioLabSheetView(
                 canvas.drawRoundRect(fillRect, trackHalfW, trackHalfW, fillPaint)
             }
 
-            val thumbHalfW = 9f * density
-            val thumbHalfH = 4.5f * density
+            val thumbHalfW = 9f * density * thumbScaleX
+            val thumbHalfH = 4.5f * density * thumbScaleY
             thumbRect.set(cx - thumbHalfW, thumbY - thumbHalfH, cx + thumbHalfW, thumbY + thumbHalfH)
             canvas.drawRoundRect(thumbRect, thumbHalfH, thumbHalfH, thumbPaint)
         }
@@ -736,22 +792,59 @@ class AudioLabSheetView(
         override fun onTouchEvent(event: MotionEvent): Boolean {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    SpringAnimatorHelper.cancelSpring(this, 1)
+                    SpringAnimatorHelper.cancelSpring(this, CHANNEL_DB)
+                    SpringAnimatorHelper.cancelSpring(this, CHANNEL_ELASTIC_X)
+                    SpringAnimatorHelper.cancelSpring(this, CHANNEL_ELASTIC_Y)
+                    mainHandler.removeCallbacks(idleDecayRunnable)
+                    lastTouchY = event.y
+                    lastTouchMs = SystemClock.elapsedRealtime()
+                    val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
+                    if (!reduced) {
+                        val lift = WaveformPillSeekBarView.ElasticThumbMath.ACTIVE_LIFT_SCALE
+                        animateThumbElasticity(lift, lift, bouncy = false)
+                    }
                     parent?.requestDisallowInterceptTouchEvent(true)
                     updateFromY(event.y)
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val dtSec = ((nowMs - lastTouchMs).coerceAtLeast(1L)) / 1000f
+                    val vyPxPerSec = (event.y - lastTouchY) / dtSec
+                    lastTouchY = event.y
+                    lastTouchMs = nowMs
+                    val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
+                    if (!reduced) {
+                        SpringAnimatorHelper.cancelSpring(this, CHANNEL_ELASTIC_X)
+                        SpringAnimatorHelper.cancelSpring(this, CHANNEL_ELASTIC_Y)
+                        val lift = WaveformPillSeekBarView.ElasticThumbMath.ACTIVE_LIFT_SCALE
+                        val stretchY = WaveformPillSeekBarView.ElasticThumbMath.computeStretchX(vyPxPerSec, reducedMotion = false)
+                        val squashX = WaveformPillSeekBarView.ElasticThumbMath.computeSquashY(stretchY)
+                        thumbScaleX = lift * squashX
+                        thumbScaleY = lift * stretchY
+                        mainHandler.removeCallbacks(idleDecayRunnable)
+                        mainHandler.postDelayed(idleDecayRunnable, IDLE_DECAY_DELAY_MS)
+                        invalidate()
+                    }
                     updateFromY(event.y)
                     return true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(idleDecayRunnable)
+                    animateThumbElasticity(1f, 1f, bouncy = true)
                     parent?.requestDisallowInterceptTouchEvent(false)
                     if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
                     return true
                 }
             }
             return super.onTouchEvent(event)
+        }
+
+        private companion object {
+            const val CHANNEL_DB = 1
+            const val CHANNEL_ELASTIC_X = 2
+            const val CHANNEL_ELASTIC_Y = 3
+            const val IDLE_DECAY_DELAY_MS = 90L
         }
 
         override fun performClick(): Boolean = super.performClick()

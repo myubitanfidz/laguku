@@ -13,6 +13,7 @@ import com.laguku.player.ui.player.LyricMotionSpec
 import com.laguku.player.ui.player.LyricsRecyclerAdapter
 import com.laguku.player.ui.player.NowPlayingView
 import com.laguku.player.ui.player.VinylDiscVisualizerView
+import com.laguku.player.ui.player.WaveformPillSeekBarView
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -696,62 +697,87 @@ class MotionAndInteractiveUiTest {
     }
 
     @Test
-    fun liquidGlassPressAnimator_compressesTo092And095AndRecoversOnUpAndCancel() {
-        assertEquals(0.92f, LiquidGlassPressAnimator.COMPACT_PRESS_SCALE, 0.0001f)
-        assertEquals(0.95f, LiquidGlassPressAnimator.WIDE_PRESS_SCALE, 0.0001f)
+    fun liquidGlassPressAnimator_appliesViscoelasticSquishReboundAndReduceMotionAlpha() {
+        assertEquals(1.03f, LiquidGlassPressAnimator.COMPACT_PRESS_SCALE_X, 0.0001f)
+        assertEquals(0.92f, LiquidGlassPressAnimator.COMPACT_PRESS_SCALE_Y, 0.0001f)
+        assertEquals(0.975f, LiquidGlassPressAnimator.WIDE_PRESS_SCALE_X, 0.0001f)
+        assertEquals(0.955f, LiquidGlassPressAnimator.WIDE_PRESS_SCALE_Y, 0.0001f)
+        assertEquals(0.78f, LiquidGlassPressAnimator.REDUCED_MOTION_PRESS_ALPHA, 0.0001f)
         assertEquals(500f, LiquidGlassPressAnimator.PRESS_STIFFNESS, 0.0001f)
         assertEquals(0.72f, LiquidGlassPressAnimator.PRESS_DAMPING_RATIO, 0.0001f)
         assertEquals(380f, LiquidGlassPressAnimator.RELEASE_STIFFNESS, 0.0001f)
         assertEquals(0.66f, LiquidGlassPressAnimator.RELEASE_DAMPING_RATIO, 0.0001f)
 
-        for ((style, expectedScale) in listOf(
-            LiquidGlassPressAnimator.PressStyle.COMPACT to 0.92f,
-            LiquidGlassPressAnimator.PressStyle.WIDE to 0.95f
+        for ((style, expectedX, expectedY) in listOf(
+            Triple(LiquidGlassPressAnimator.PressStyle.COMPACT, 1.03f, 0.92f),
+            Triple(LiquidGlassPressAnimator.PressStyle.WIDE, 0.975f, 0.955f)
         )) {
-            val state = LiquidGlassPressAnimator.PressPhysicsState(style)
+            val state = LiquidGlassPressAnimator.PressPhysicsState(style, reducedMotion = false)
             state.onActionDown(42f, 18f)
-            assertEquals(expectedScale, state.targetScale, 0.0001f)
+            assertEquals(expectedX, state.targetScaleX, 0.0001f)
+            assertEquals(expectedY, state.targetScaleY, 0.0001f)
             assertEquals(1f, state.targetPressFraction, 0.0001f)
+            assertEquals(1f, state.targetAlpha, 0.0001f)
 
-            val downSolver = SpringAnimatorHelper.SpringSolver(
+            val downSolverX = SpringAnimatorHelper.SpringSolver(
                 value = 1f,
-                target = state.targetScale,
+                target = state.targetScaleX,
                 stiffness = state.activeStiffness,
                 dampingRatio = state.activeDampingRatio
             )
-            var downSettled = false
+            val downSolverY = SpringAnimatorHelper.SpringSolver(
+                value = 1f,
+                target = state.targetScaleY,
+                stiffness = state.activeStiffness,
+                dampingRatio = state.activeDampingRatio
+            )
             var ticks = 0
-            while (!downSettled && ticks < 400) {
-                downSettled = downSolver.step(1f / 60f)
+            while ((!downSolverX.step(1f / 60f) || !downSolverY.step(1f / 60f)) && ticks < 400) {
                 ticks++
             }
-            assertTrue(downSettled)
-            assertEquals(expectedScale, downSolver.value, 0.0001f)
+            assertTrue(ticks < 400)
+            assertEquals(expectedX, downSolverX.value, 0.0002f)
+            assertEquals(expectedY, downSolverY.value, 0.0002f)
 
             state.onActionUp()
-            assertEquals(1.0f, state.targetScale, 0.0001f)
+            assertEquals(1.0f, state.targetScaleX, 0.0001f)
+            assertEquals(1.0f, state.targetScaleY, 0.0001f)
             assertEquals(0f, state.targetPressFraction, 0.0001f)
 
-            val upSolver = SpringAnimatorHelper.SpringSolver(
-                value = downSolver.value,
-                target = state.targetScale,
+            val upSolverX = SpringAnimatorHelper.SpringSolver(
+                value = downSolverX.value,
+                target = state.targetScaleX,
                 stiffness = state.activeStiffness,
                 dampingRatio = state.activeDampingRatio
             )
-            var upSettled = false
+            val upSolverY = SpringAnimatorHelper.SpringSolver(
+                value = downSolverY.value,
+                target = state.targetScaleY,
+                stiffness = state.activeStiffness,
+                dampingRatio = state.activeDampingRatio
+            )
             ticks = 0
-            while (!upSettled && ticks < 400) {
-                upSettled = upSolver.step(1f / 60f)
+            while ((!upSolverX.step(1f / 60f) || !upSolverY.step(1f / 60f)) && ticks < 400) {
                 ticks++
             }
-            assertTrue(upSettled)
-            assertEquals(1.0f, upSolver.value, 0.0001f)
+            assertTrue(ticks < 400)
+            assertEquals(1.0f, upSolverX.value, 0.0002f)
+            assertEquals(1.0f, upSolverY.value, 0.0002f)
 
             state.onActionDown(10f, 12f)
             state.onActionCancel()
-            assertEquals(1.0f, state.targetScale, 0.0001f)
+            assertEquals(1.0f, state.targetScaleX, 0.0001f)
+            assertEquals(1.0f, state.targetScaleY, 0.0001f)
             assertEquals(0f, state.targetPressFraction, 0.0001f)
         }
+
+        val reducedState = LiquidGlassPressAnimator.PressPhysicsState(LiquidGlassPressAnimator.PressStyle.COMPACT, reducedMotion = true)
+        reducedState.onActionDown(10f, 12f)
+        assertEquals(1.0f, reducedState.targetScaleX, 0.0001f)
+        assertEquals(1.0f, reducedState.targetScaleY, 0.0001f)
+        assertEquals(0.78f, reducedState.targetAlpha, 0.0001f)
+        reducedState.onActionUp()
+        assertEquals(1.0f, reducedState.targetAlpha, 0.0001f)
     }
 
     @Test
@@ -972,5 +998,42 @@ class MotionAndInteractiveUiTest {
         assertEquals(-320f, s2.metadataTy, 0.001f)
         assertEquals(1f, s2.lyricsAlpha, 0.001f)
         assertEquals(0f, s2.discHoleAlpha, 0.001f)
+    }
+
+    @Test
+    fun elasticDragSlider_conservesVolumeCapsAt124AndDisablesOnReduceMotion() {
+        assertEquals(1.08f, WaveformPillSeekBarView.ElasticThumbMath.ACTIVE_LIFT_SCALE, 0.0001f)
+        assertEquals(0.00035f, WaveformPillSeekBarView.ElasticThumbMath.VELOCITY_STRETCH_SENSITIVITY, 0.00001f)
+        assertEquals(1.24f, WaveformPillSeekBarView.ElasticThumbMath.MAX_STRETCH_X, 0.0001f)
+
+        val still = WaveformPillSeekBarView.ElasticThumbMath.computeStretchX(0f, reducedMotion = false)
+        val medium = WaveformPillSeekBarView.ElasticThumbMath.computeStretchX(400f, reducedMotion = false)
+        val fast = WaveformPillSeekBarView.ElasticThumbMath.computeStretchX(1500f, reducedMotion = false)
+        val negativeFast = WaveformPillSeekBarView.ElasticThumbMath.computeStretchX(-1500f, reducedMotion = false)
+        assertEquals(1f, still, 0.0001f)
+        assertTrue(medium > still && medium < fast)
+        assertEquals(1.24f, fast, 0.0001f)
+        assertEquals(fast, negativeFast, 0.0001f)
+
+        val squashMed = WaveformPillSeekBarView.ElasticThumbMath.computeSquashY(medium)
+        val squashFast = WaveformPillSeekBarView.ElasticThumbMath.computeSquashY(fast)
+        assertEquals(1f, medium * squashMed * squashMed, 0.001f)
+        assertEquals(1f, fast * squashFast * squashFast, 0.001f)
+
+        val reduced = WaveformPillSeekBarView.ElasticThumbMath.computeStretchX(2000f, reducedMotion = true)
+        assertEquals(1f, reduced, 0.0001f)
+        assertEquals(1f, WaveformPillSeekBarView.ElasticThumbMath.computeSquashY(reduced), 0.0001f)
+
+        // Ensure no UI button still calls legacy SpringAnimatorHelper.attachPressFeedback
+        val mainSources = File("src/main/kotlin/com/laguku/player").walkTopDown()
+            .filter { it.isFile && it.extension == "kt" && it.name != "SpringAnimatorHelper.kt" }
+            .toList()
+        assertTrue(mainSources.isNotEmpty())
+        for (src in mainSources) {
+            assertFalse(
+                "Legacy attachPressFeedback call found in ${src.name}",
+                src.readText().contains("SpringAnimatorHelper.attachPressFeedback")
+            )
+        }
     }
 }

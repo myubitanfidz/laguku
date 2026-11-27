@@ -4,19 +4,28 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.util.LruCache
 import android.util.TypedValue
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import com.laguku.player.model.ChapterMarker
 import com.laguku.player.model.CoverPalette
 import com.laguku.player.ui.glass.CoverPaletteExtractor
+import com.laguku.player.ui.glass.LiquidGlassDrawable
+import com.laguku.player.ui.motion.SpringAnimatorHelper
 import java.io.File
 import java.io.RandomAccessFile
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+import kotlin.math.sqrt
 
 /**
  * Pill-shaped audio waveform seekbar with 1:1 finger scrubbing, cached per-track energy
@@ -28,6 +37,22 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
     attrs: AttributeSet? = null,
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
+
+    object ElasticThumbMath {
+        const val ACTIVE_LIFT_SCALE = 1.08f
+        const val VELOCITY_STRETCH_SENSITIVITY = 0.00035f
+        const val MAX_STRETCH_X = 1.24f
+
+        fun computeStretchX(vxPxPerSec: Float, reducedMotion: Boolean = false): Float {
+            if (reducedMotion) return 1f
+            return (1f + abs(vxPxPerSec) * VELOCITY_STRETCH_SENSITIVITY).coerceIn(1f, MAX_STRETCH_X)
+        }
+
+        fun computeSquashY(stretchX: Float): Float {
+            val s = stretchX.coerceAtLeast(1f)
+            return (1f / sqrt(s)).coerceIn(0.80f, 1f)
+        }
+    }
 
     object WaveformMath {
 
@@ -126,6 +151,21 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
 
     private val barRect = RectF()
     private val playheadRect = RectF()
+    private val thumbBounds = Rect()
+    private val thumbGlass = LiquidGlassDrawable(context, cornerRadiusDp = 12f, rimWidthDp = 1.0f).apply {
+        setGlassVariant(LiquidGlassDrawable.GlassVariant.CLEAR)
+        setTintProfile(baseFraction = 0.24f, accentFraction = 0.36f, preferAccentGlow = true)
+    }
+    private val thumbBaseWidthPx = 28f * density
+    private val thumbBaseHeightPx = 22f * density
+    private var thumbScale: Float = 1f
+    private var thumbStretchX: Float = 1f
+    private var thumbSquashY: Float = 1f
+    private var smoothedVx: Float = 0f
+    private var lastTouchX: Float = 0f
+    private var lastTouchTimeMs: Long = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val idleDecayRunnable = Runnable { reboundThumbStretchOnly() }
 
     private val elapsedChars = CharArray(12)
     private var elapsedLen = 0
@@ -144,6 +184,8 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
         accentColor = palette.accentGlow
         playedBarPaint.color = accentColor
         abBracketPaint.color = accentColor
+        thumbGlass.setPalette(palette)
+        thumbGlass.setPureLiquidColor(palette.vividPrimary)
         invalidate()
     }
 
@@ -274,13 +316,27 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
             }
         }
 
-        // Playhead vertical pill
+        // Playhead vertical pill + elastic refractive glass thumb lens while scrubbing
         if (isScrubbing || durationMs > 0L) {
             val halfW = (if (isScrubbing) playheadWidthPx * 1.2f else playheadWidthPx) * 0.5f
             val cx = playheadX.coerceIn(left + halfW, right - halfW)
             val phH = if (isScrubbing) waveformZoneHeightPx else waveformZoneHeightPx * 0.88f
             playheadRect.set(cx - halfW, centerY - phH * 0.5f, cx + halfW, centerY + phH * 0.5f)
             canvas.drawRoundRect(playheadRect, halfW, halfW, playheadPaint)
+
+            if (isScrubbing || thumbScale > 1.005f || abs(thumbStretchX - 1f) > 0.005f) {
+                val lensHalfW = thumbBaseWidthPx * thumbScale * thumbStretchX * 0.5f
+                val lensHalfH = thumbBaseHeightPx * thumbScale * thumbSquashY * 0.5f
+                val lensCx = playheadX.coerceIn(left + lensHalfW * 0.5f, right - lensHalfW * 0.5f)
+                thumbBounds.set(
+                    (lensCx - lensHalfW).roundToInt(),
+                    (centerY - lensHalfH).roundToInt(),
+                    (lensCx + lensHalfW).roundToInt(),
+                    (centerY + lensHalfH).roundToInt()
+                )
+                thumbGlass.bounds = thumbBounds
+                thumbGlass.draw(canvas)
+            }
         }
 
         val baselineY = zoneBottom + labelTopGapPx - elapsedPaint.fontMetrics.ascent
@@ -295,11 +351,20 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!isEnabled || durationMs <= 0L) return super.onTouchEvent(event)
+        val nowMs = SystemClock.elapsedRealtime()
+        val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
+                mainHandler.removeCallbacks(idleDecayRunnable)
                 isScrubbing = true
+                lastTouchX = event.x
+                lastTouchTimeMs = nowMs
+                smoothedVx = 0f
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                thumbGlass.setPressState(1f, event.x, event.y)
+                animateThumbScale(if (reduced) 1f else ElasticThumbMath.ACTIVE_LIFT_SCALE, bouncy = false, reduced = reduced)
                 scrubPositionMs = xToPositionMs(event.x)
                 updateTimeBuffers(force = true)
                 onScrubPreviewListener?.invoke(scrubPositionMs, true)
@@ -308,6 +373,23 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_MOVE -> {
                 if (isScrubbing) {
+                    val dtSec = ((nowMs - lastTouchTimeMs).coerceAtLeast(1L)) / 1000f
+                    val vx = (event.x - lastTouchX) / dtSec
+                    lastTouchX = event.x
+                    lastTouchTimeMs = nowMs
+                    smoothedVx = smoothedVx * 0.45f + vx * 0.55f
+
+                    SpringAnimatorHelper.cancelSpring(this, CHANNEL_THUMB_STRETCH_X)
+                    SpringAnimatorHelper.cancelSpring(this, CHANNEL_THUMB_SQUASH_Y)
+                    thumbStretchX = ElasticThumbMath.computeStretchX(smoothedVx, reduced)
+                    thumbSquashY = ElasticThumbMath.computeSquashY(thumbStretchX)
+                    thumbGlass.setPressTouchPosition(event.x, event.y)
+
+                    mainHandler.removeCallbacks(idleDecayRunnable)
+                    if (!reduced) {
+                        mainHandler.postDelayed(idleDecayRunnable, 75L)
+                    }
+
                     scrubPositionMs = xToPositionMs(event.x)
                     updateTimeBuffers(force = false)
                     onScrubPreviewListener?.invoke(scrubPositionMs, true)
@@ -317,10 +399,14 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_UP -> {
                 if (isScrubbing) {
+                    mainHandler.removeCallbacks(idleDecayRunnable)
+                    smoothedVx = 0f
                     scrubPositionMs = xToPositionMs(event.x)
                     positionMs = scrubPositionMs
                     isScrubbing = false
                     parent?.requestDisallowInterceptTouchEvent(false)
+                    thumbGlass.setPressState(0f, event.x, event.y)
+                    reboundThumbOnRelease(reduced)
                     updateTimeBuffers(force = true)
                     onScrubPreviewListener?.invoke(scrubPositionMs, false)
                     onSeekListener?.invoke(scrubPositionMs)
@@ -331,8 +417,12 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_CANCEL -> {
                 if (isScrubbing) {
+                    mainHandler.removeCallbacks(idleDecayRunnable)
+                    smoothedVx = 0f
                     isScrubbing = false
                     parent?.requestDisallowInterceptTouchEvent(false)
+                    thumbGlass.setPressState(0f, event.x, event.y)
+                    reboundThumbOnRelease(reduced)
                     updateTimeBuffers(force = true)
                     onScrubPreviewListener?.invoke(positionMs, false)
                     invalidate()
@@ -341,6 +431,79 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    fun cancelActiveAnimations() {
+        mainHandler.removeCallbacks(idleDecayRunnable)
+        SpringAnimatorHelper.cancelSpring(this, CHANNEL_THUMB_SCALE)
+        SpringAnimatorHelper.cancelSpring(this, CHANNEL_THUMB_STRETCH_X)
+        SpringAnimatorHelper.cancelSpring(this, CHANNEL_THUMB_SQUASH_Y)
+        thumbScale = 1f
+        thumbStretchX = 1f
+        thumbSquashY = 1f
+        smoothedVx = 0f
+        thumbGlass.setPressState(0f)
+        invalidate()
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelActiveAnimations()
+        super.onDetachedFromWindow()
+    }
+
+    private fun animateThumbScale(target: Float, bouncy: Boolean, reduced: Boolean) {
+        val profile = when {
+            reduced -> SpringAnimatorHelper.SPRING_REDUCED_MOTION
+            bouncy -> SpringAnimatorHelper.SPRING_BOUNCY
+            else -> SpringAnimatorHelper.SPRING_SNAPPY
+        }
+        SpringAnimatorHelper.animateSpring(
+            key = this,
+            start = thumbScale,
+            target = target,
+            stiffness = profile.stiffness,
+            dampingRatio = profile.dampingRatio,
+            channel = CHANNEL_THUMB_SCALE,
+            onUpdate = { s ->
+                thumbScale = s
+                invalidate()
+            }
+        )
+    }
+
+    private fun reboundThumbStretchOnly() {
+        val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
+        val profile = if (reduced) SpringAnimatorHelper.SPRING_REDUCED_MOTION else SpringAnimatorHelper.SPRING_BOUNCY
+        smoothedVx = 0f
+        SpringAnimatorHelper.animateSpring(
+            key = this,
+            start = thumbStretchX,
+            target = 1f,
+            stiffness = profile.stiffness,
+            dampingRatio = profile.dampingRatio,
+            channel = CHANNEL_THUMB_STRETCH_X,
+            onUpdate = { sx ->
+                thumbStretchX = sx
+                invalidate()
+            }
+        )
+        SpringAnimatorHelper.animateSpring(
+            key = this,
+            start = thumbSquashY,
+            target = 1f,
+            stiffness = profile.stiffness,
+            dampingRatio = profile.dampingRatio,
+            channel = CHANNEL_THUMB_SQUASH_Y,
+            onUpdate = { sy ->
+                thumbSquashY = sy
+                invalidate()
+            }
+        )
+    }
+
+    private fun reboundThumbOnRelease(reduced: Boolean) {
+        animateThumbScale(1f, bouncy = !reduced, reduced = reduced)
+        reboundThumbStretchOnly()
     }
 
     override fun performClick(): Boolean = super.performClick()
@@ -411,6 +574,9 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
 
     companion object {
         const val WAVEFORM_BAR_COUNT = 48
+        private const val CHANNEL_THUMB_SCALE = 51
+        private const val CHANNEL_THUMB_STRETCH_X = 52
+        private const val CHANNEL_THUMB_SQUASH_Y = 53
         private val waveformCache = LruCache<String, FloatArray>(64)
 
         /**

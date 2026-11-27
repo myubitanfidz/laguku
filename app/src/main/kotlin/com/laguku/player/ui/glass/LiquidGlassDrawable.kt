@@ -1196,10 +1196,11 @@ class LiquidGlassDrawable(
                     float2 n = normalize(p / max(halfSize, float2(1.0)));
                     float dir135 = clamp(dot(n, normalize(float2(-0.7071, -0.7071))) * 0.5 + 0.5, 0.0, 1.0);
 
-                    // Subtle chromatic dispersion across R/G/B rim channels (2%..6%)
-                    float rBand = clamp(m * (1.0 + uDispersion), 0.0, 1.0);
+                    // Subtle chromatic dispersion across R/G/B rim channels (2%..6%) boosted slightly on press
+                    float effDisp = clamp(uDispersion * (1.0 + 0.45 * uPressFactor), 0.02, 0.06);
+                    float rBand = clamp(m * (1.0 + effDisp), 0.0, 1.0);
                     float gBand = m;
-                    float bBand = clamp(m * (1.0 - uDispersion), 0.0, 1.0);
+                    float bBand = clamp(m * (1.0 - effDisp), 0.0, 1.0);
 
                     float baseIntensity = mix(0.24, 0.36, uLightPolarity) * (1.0 + 0.35 * uPressFactor) * uMaterialization;
                     float3 prism = float3(
