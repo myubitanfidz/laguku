@@ -778,7 +778,8 @@ class MotionAndInteractiveUiTest {
         assertEquals(160f, PageMotionSpec.PAGE_MORPH_STIFFNESS, 0.0001f)
         assertEquals(0.68f, PageMotionSpec.PAGE_MORPH_DAMPING_RATIO, 0.0001f)
         assertEquals(0.94f, PageMotionSpec.LIBRARY_RECEDE_SCALE, 0.0001f)
-        assertEquals(35L, PageMotionSpec.LIBRARY_STAGGER_STEP_MS)
+        assertEquals(PageMotionSpec.LIBRARY_STAGGER_STEP_MS, 35L)
+        assertEquals(8, PageMotionSpec.LIBRARY_STAGGER_MAX_ITEMS)
         assertEquals(24f, PageMotionSpec.LIBRARY_ROW_ENTRY_OFFSET_DP, 0.0001f)
         assertEquals(72f, PageMotionSpec.SWIPE_COMMIT_THRESHOLD_DP, 0.0001f)
         assertEquals(0.68f, PageMotionSpec.SWIPE_RUBBER_BAND_RESISTANCE, 0.0001f)
@@ -922,5 +923,54 @@ class MotionAndInteractiveUiTest {
         assertTrue(lvSource.contains("collectionBtn"))
         assertTrue(lvSource.contains("utilitiesBtn"))
         assertTrue(lvSource.contains("bottomOverlay"))
+    }
+
+    @Test
+    fun continuousModeMorph_interpolatesSingleCoverAndMetadataWithoutDuplicates() {
+        val npSource = File("src/main/kotlin/com/laguku/player/ui/player/NowPlayingView.kt").readText()
+        assertFalse(npSource.contains("lyricsMiniHeader"))
+        assertFalse(npSource.contains("miniCoverFrame"))
+        assertFalse(npSource.contains("miniTrackTitleView"))
+
+        val lvSource = File("src/main/kotlin/com/laguku/player/ui/library/LibraryView.kt").readText()
+        assertTrue(lvSource.contains("PageMotionSpec.LIBRARY_STAGGER_MAX_ITEMS"))
+
+        val coverSizeDp = 260f
+        val s0 = NowPlayingView.ContinuousModeMorphMath.evaluate(0.0f, coverSizeDp, -120f, -240f, 56f, -320f)
+        val sMid1 = NowPlayingView.ContinuousModeMorphMath.evaluate(0.5f, coverSizeDp, -120f, -240f, 56f, -320f)
+        val s1 = NowPlayingView.ContinuousModeMorphMath.evaluate(1.0f, coverSizeDp, -120f, -240f, 56f, -320f)
+        val sMid2 = NowPlayingView.ContinuousModeMorphMath.evaluate(1.5f, coverSizeDp, -120f, -240f, 56f, -320f)
+        val s2 = NowPlayingView.ContinuousModeMorphMath.evaluate(2.0f, coverSizeDp, -120f, -240f, 56f, -320f)
+
+        // 0.0 -> 1.0: corner radius morphs 20dp -> 50% circle, metadata stays anchored
+        assertEquals(20f, s0.coverCornerRadiusDp, 0.001f)
+        assertEquals(0f, s0.discHoleAlpha, 0.001f)
+        assertEquals(1f, s0.coverScale, 0.001f)
+        assertEquals(0f, s0.metadataTy, 0.001f)
+        assertEquals(0f, s0.lyricsAlpha, 0.001f)
+
+        assertTrue(sMid1.coverCornerRadiusDp > 20f && sMid1.coverCornerRadiusDp < 130f)
+        assertTrue(sMid1.discHoleAlpha in 0.1f..0.9f)
+        assertEquals(0f, sMid1.metadataTy, 0.001f)
+
+        assertEquals(130f, s1.coverCornerRadiusDp, 0.001f)
+        assertEquals(1f, s1.discHoleAlpha, 0.001f)
+        assertEquals(0f, s1.metadataTy, 0.001f)
+        assertEquals(0f, s1.lyricsAlpha, 0.001f)
+
+        // 1.0 -> 2.0: same single cover shrinks to 44dp (10dp radius) & metadata slides synchronously
+        assertTrue(sMid2.coverScale in 0.2f..0.9f)
+        assertTrue(sMid2.coverTy < 0f && sMid2.coverTy > -240f)
+        assertTrue(sMid2.metadataTy < 0f && sMid2.metadataTy > -320f)
+        assertTrue(sMid2.lyricsAlpha in 0.1f..0.9f)
+
+        assertEquals(10f, s2.coverCornerRadiusDp, 0.001f)
+        assertEquals(44f / coverSizeDp, s2.coverScale, 0.001f)
+        assertEquals(-120f, s2.coverTx, 0.001f)
+        assertEquals(-240f, s2.coverTy, 0.001f)
+        assertEquals(56f, s2.metadataTx, 0.001f)
+        assertEquals(-320f, s2.metadataTy, 0.001f)
+        assertEquals(1f, s2.lyricsAlpha, 0.001f)
+        assertEquals(0f, s2.discHoleAlpha, 0.001f)
     }
 }

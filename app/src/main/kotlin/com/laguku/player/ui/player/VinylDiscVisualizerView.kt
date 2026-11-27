@@ -390,6 +390,9 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
                     if (prevState != NowPlayingView.HorizontalSwipeCommitController.GestureState.HORIZONTAL_DRAG) {
                         parent?.requestDisallowInterceptTouchEvent(true)
                     }
+                    if (swipeController.thresholdCrossedThisMove) {
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }
                     translationX = swipeController.translationX
                     return true
                 }

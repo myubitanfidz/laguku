@@ -9,6 +9,7 @@ object PageMotionSpec {
     const val PAGE_MORPH_DAMPING_RATIO = 0.68f
     const val LIBRARY_RECEDE_SCALE = 0.94f
     const val LIBRARY_STAGGER_STEP_MS = 35L
+    const val LIBRARY_STAGGER_MAX_ITEMS = 8
     const val LIBRARY_ROW_ENTRY_OFFSET_DP = 24f
     const val SWIPE_COMMIT_THRESHOLD_DP = 72f
     const val SWIPE_RUBBER_BAND_RESISTANCE = 0.68f

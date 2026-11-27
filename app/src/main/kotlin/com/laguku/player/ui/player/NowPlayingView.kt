@@ -32,7 +32,6 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
-import android.view.ViewTreeObserver
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -459,6 +458,83 @@ class NowPlayingView(
         }
     }
 
+    object ContinuousModeMorphMath {
+        data class MorphState(
+            val progress: Float,
+            val coverCornerRadiusDp: Float,
+            val coverScale: Float,
+            val coverTx: Float,
+            val coverTy: Float,
+            val discHoleAlpha: Float,
+            val vinylLayerAlpha: Float,
+            val coverAuraAlpha: Float,
+            val metadataTx: Float,
+            val metadataTy: Float,
+            val metadataScale: Float,
+            val passiveHeaderAlpha: Float,
+            val favQueueAlpha: Float,
+            val lyricsAlpha: Float,
+            val lyricsScale: Float
+        )
+
+        fun evaluate(
+            modeProgress: Float,
+            coverSizeDp: Float,
+            coverToMiniDx: Float,
+            coverToMiniDy: Float,
+            metaToMiniDx: Float,
+            metaToMiniDy: Float
+        ): MorphState {
+            val p = modeProgress.coerceIn(0f, 2f)
+            val t1 = p.coerceIn(0f, 1f)
+            val t2 = (p - 1f).coerceIn(0f, 1f)
+            val s1 = t1 * t1 * (3f - 2f * t1)
+            val s2 = t2 * t2 * (3f - 2f * t2)
+            val safeCoverDp = coverSizeDp.coerceAtLeast(LyricsMorphSpec.MINI_COVER_SIZE_DP)
+            val discRadiusDp = safeCoverDp * 0.5f
+            val miniScale = (LyricsMorphSpec.MINI_COVER_SIZE_DP / safeCoverDp).coerceIn(0.12f, 1f)
+
+            val cornerDp = if (p <= 1f) {
+                20f + (discRadiusDp - 20f) * t1
+            } else {
+                discRadiusDp + (LyricsMorphSpec.MINI_COVER_CORNER_RADIUS_DP - discRadiusDp) * t2
+            }
+            val coverScale = 1f + (miniScale - 1f) * t2
+            val coverTx = coverToMiniDx * t2
+            val coverTy = coverToMiniDy * t2
+
+            val discHoleAlpha = if (p <= 1f) s1 else (1f - s2)
+            val vinylLayerAlpha = discHoleAlpha
+            val coverAuraAlpha = if (p <= 1f) 1f - 0.40f * t1 else 0.60f * (1f - t2)
+
+            val metadataTx = metaToMiniDx * t2
+            val metadataTy = metaToMiniDy * t2
+            val metadataScale = 1f + (0.89f - 1f) * t2
+            val passiveAlpha = 1f - s2
+            val favQueueAlpha = 1f - s2
+            val lyricsAlpha = s2
+            val lyricsScale = 0.94f + 0.06f * t2
+
+            return MorphState(
+                progress = p,
+                coverCornerRadiusDp = cornerDp,
+                coverScale = coverScale,
+                coverTx = coverTx,
+                coverTy = coverTy,
+                discHoleAlpha = discHoleAlpha,
+                vinylLayerAlpha = vinylLayerAlpha,
+                coverAuraAlpha = coverAuraAlpha,
+                metadataTx = metadataTx,
+                metadataTy = metadataTy,
+                metadataScale = metadataScale,
+                passiveHeaderAlpha = passiveAlpha,
+                favQueueAlpha = favQueueAlpha,
+                lyricsAlpha = lyricsAlpha,
+                lyricsScale = lyricsScale
+            )
+        }
+    }
+
     object MetadataGlassSpec {
         const val CORNER_RADIUS_DP = 18f
         const val RIM_WIDTH_DP = 1.0f
@@ -856,9 +932,10 @@ class NowPlayingView(
 
     private var topInsetPx: Int = 0
     private var bottomInsetPx: Int = 0
-    private val morphLocA = IntArray(2)
-    private val morphLocB = IntArray(2)
-    private var activeMorphPreDrawListener: ViewTreeObserver.OnPreDrawListener? = null
+    private var modeProgress: Float = 0f
+    private var currentCoverCornerRadiusPx: Float = 20f * density
+    private val anchorPosA = IntArray(2)
+    private val anchorPosB = IntArray(2)
 
     private val ambientMeshView = AmbientMeshBackdropView(context)
     private val contentColumn = LinearLayout(context)
@@ -872,21 +949,13 @@ class NowPlayingView(
     private val qualityBadgeGlass = LiquidGlassDrawable(context, 14f, rimWidthDp = MetadataGlassSpec.RIM_WIDTH_DP)
     private val routeBadgeView = TextView(context)
 
-    // Floating Mini Header (shown when Lyrics mode is active)
-    private val lyricsMiniHeader = LinearLayout(context)
-    private val miniCoverFrame = FrameLayout(context)
-    private val miniCoverPlaceholder = ImageView(context)
-    private val miniCoverImage = ImageView(context)
-    private val miniTitleCol = LinearLayout(context)
-    private val miniTrackTitleView = TextView(context)
-    private val miniTrackArtistView = TextView(context)
-
     private val stageFrame = FrameLayout(context)
     private val coverContainer = FrameLayout(context)
     private val coverAuraView = CoverAuraView(context)
     private val coverCard = FrameLayout(context)
     private val coverPlaceholder = ImageView(context)
     private val coverImage = ImageView(context)
+    private val discCenterOverlay = DiscCenterOverlayView(context)
 
     private val vinylDiscView = VinylDiscVisualizerView(context)
 
@@ -1058,6 +1127,7 @@ class NowPlayingView(
         vinylDiscView.setHostActive(active)
         if (!active) {
             modeScrubPill.cancelActiveInteractions()
+            SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
             SpringAnimatorHelper.cancelSpring(playLoupeView)
             SpringAnimatorHelper.cancelSpring(coverCard, CHANNEL_COVER_DRAG)
             playLoupeView.translationX = 0f
@@ -1274,16 +1344,10 @@ class NowPlayingView(
             coverImage.setImageBitmap(bitmap)
             coverImage.visibility = View.VISIBLE
             coverPlaceholder.visibility = View.GONE
-            miniCoverImage.setImageBitmap(bitmap)
-            miniCoverImage.visibility = View.VISIBLE
-            miniCoverPlaceholder.visibility = View.GONE
         } else {
             coverImage.setImageBitmap(null)
             coverImage.visibility = View.GONE
             coverPlaceholder.visibility = View.VISIBLE
-            miniCoverImage.setImageBitmap(null)
-            miniCoverImage.visibility = View.GONE
-            miniCoverPlaceholder.visibility = View.VISIBLE
         }
     }
 
@@ -1362,8 +1426,6 @@ class NowPlayingView(
             albumTitleView.text = context.getString(R.string.app_name)
             trackTitleView.text = context.getString(R.string.unknown_title)
             trackArtistView.text = context.getString(R.string.unknown_artist)
-            miniTrackTitleView.text = context.getString(R.string.unknown_title)
-            miniTrackArtistView.text = context.getString(R.string.unknown_artist)
             currentQualityInfo = AudioQualityInfo()
             currentAuditStatus = LosslessAuditStatus.NOT_APPLICABLE
             qualityBadgeView.visibility = View.GONE
@@ -1399,8 +1461,6 @@ class NowPlayingView(
         albumTitleView.text = track.album.ifBlank { context.getString(R.string.unknown_album) }
         trackTitleView.text = titleStr
         trackArtistView.text = artistStr
-        miniTrackTitleView.text = titleStr
-        miniTrackArtistView.text = artistStr
         seekWaveformView.setChapters(track.chapters)
         seekWaveformView.setTrackKey(track.contentUri.ifBlank { track.path })
         currentDurationKnownMs = track.durationMs
@@ -1531,8 +1591,7 @@ class NowPlayingView(
         ambientMeshView.setAnimationActive(false)
         lyricsAdapter.setHostActive(false)
         lyricsAdapter.cancelScrollAnimation(lyricsRecycler)
-        clearPendingMorphPreDraw()
-        SpringAnimatorHelper.cancelSpring(this, CHANNEL_CHROME_MORPH)
+        SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
         SpringAnimatorHelper.cancelSpring(this, CHANNEL_AMOLED)
         SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
         SpringAnimatorHelper.cancelSpring(playLoupeView)
@@ -1673,79 +1732,6 @@ class NowPlayingView(
         )
         topDisplayZone.addView(topHeaderFrame, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        val miniCoverSize = dp(LyricsMorphSpec.MINI_COVER_SIZE_DP.toInt())
-        val miniOutline = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                outline.setRoundRect(
-                    0,
-                    0,
-                    view.width,
-                    view.height,
-                    LyricsMorphSpec.MINI_COVER_CORNER_RADIUS_DP * density
-                )
-            }
-        }
-        miniCoverFrame.apply {
-            outlineProvider = miniOutline
-            clipToOutline = true
-            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
-            setOnClickListener {
-                setDisplayMode(DisplayMode.FULL_COVER, animate = true, syncScrub = true)
-            }
-        }
-        miniCoverPlaceholder.apply {
-            setImageResource(R.drawable.ic_default_album_cover)
-            scaleType = ImageView.ScaleType.CENTER_CROP
-        }
-        miniCoverImage.apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            visibility = View.GONE
-        }
-        miniCoverFrame.addView(miniCoverPlaceholder, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        miniCoverFrame.addView(miniCoverImage, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-
-        miniTitleCol.apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        miniTrackTitleView.apply {
-            setTextColor(0xFFFFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, LyricsMorphSpec.MINI_TITLE_SIZE_SP)
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        miniTrackArtistView.apply {
-            setTextColor(0xFFFFFFFF.toInt())
-            alpha = LyricsMorphSpec.MINI_ARTIST_ALPHA
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, LyricsMorphSpec.MINI_ARTIST_SIZE_SP)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        miniTitleCol.addView(miniTrackTitleView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        miniTitleCol.addView(
-            miniTrackArtistView,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(1)
-            }
-        )
-
-        lyricsMiniHeader.apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(2), dp(4), dp(6))
-            visibility = View.GONE
-            addView(miniCoverFrame, LinearLayout.LayoutParams(miniCoverSize, miniCoverSize))
-            addView(
-                miniTitleCol,
-                LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginStart = dp(12)
-                }
-            )
-        }
-        topDisplayZone.addView(lyricsMiniHeader, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-
         buildCenterStage()
         topDisplayZone.addView(
             stageFrame,
@@ -1757,28 +1743,35 @@ class NowPlayingView(
 
         var downY = 0f
         var downX = 0f
-        val attachSwipeCollapse: (View) -> Unit = { target ->
-            target.setOnTouchListener { _, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        downX = event.x
-                        downY = event.y
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        val dy = event.y - downY
-                        val dx = event.x - downX
-                        if (dy > touchSlop * 5 && dy > abs(dx) * 1.4f) {
-                            onCollapse()
-                            return@setOnTouchListener true
-                        }
+        topHeaderFrame.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = event.y - downY
+                    val dx = event.x - downX
+                    if (dy > touchSlop * 5 && dy > abs(dx) * 1.4f) {
+                        onCollapse()
+                        return@setOnTouchListener true
                     }
                 }
-                false
+                MotionEvent.ACTION_UP -> {
+                    if (displayMode == DisplayMode.LYRICS_FOCUS &&
+                        abs(event.x - downX) < touchSlop &&
+                        abs(event.y - downY) < touchSlop &&
+                        event.x <= dp(56)
+                    ) {
+                        setDisplayMode(DisplayMode.FULL_COVER, animate = true, syncScrub = true)
+                        return@setOnTouchListener true
+                    }
+                }
             }
+            false
         }
-        attachSwipeCollapse(passiveHeader)
-        attachSwipeCollapse(lyricsMiniHeader)
         coverContainer.setOnTouchListener { v, event ->
+            if (modeProgress > 1.5f) return@setOnTouchListener false
             val nowMs = SystemClock.elapsedRealtime()
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -1856,7 +1849,9 @@ class NowPlayingView(
     private fun buildCenterStage() {
         val coverOutlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
-                outline.setRoundRect(0, 0, view.width, view.height, 20f * density)
+                val maxR = minOf(view.width, view.height) * 0.5f
+                val r = currentCoverCornerRadiusPx.coerceIn(0f, maxR)
+                outline.setRoundRect(0, 0, view.width, view.height, r)
             }
         }
         stageFrame.apply {
@@ -1896,6 +1891,7 @@ class NowPlayingView(
         }
         coverCard.addView(coverPlaceholder, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         coverCard.addView(coverImage, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        coverCard.addView(discCenterOverlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         coverContainer.addView(coverAuraView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
         coverContainer.addView(coverCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
@@ -2323,9 +2319,9 @@ class NowPlayingView(
             }
         )
 
-        stageFrame.addView(coverContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         stageFrame.addView(vinylDiscView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         stageFrame.addView(lyricsContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        stageFrame.addView(coverContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
     private fun configureCompactPillBtn(tv: TextView, label: String, onClick: () -> Unit) {
@@ -2447,12 +2443,11 @@ class NowPlayingView(
 
     private fun setZenMode(enabled: Boolean) {
         zenModeActive = enabled
-        val activeHeader = if (displayMode == DisplayMode.LYRICS_FOCUS) lyricsMiniHeader else passiveHeader
         if (enabled) {
-            SpringAnimatorHelper.springDismiss(activeHeader, toTranslationY = -dp(12).toFloat(), toScale = 0.98f)
+            SpringAnimatorHelper.springDismiss(topHeaderFrame, toTranslationY = -dp(12).toFloat(), toScale = 0.98f)
             SpringAnimatorHelper.springDismiss(bottomControlDock, toTranslationY = dp(18).toFloat(), toScale = 0.98f)
         } else {
-            SpringAnimatorHelper.springReveal(activeHeader, fromTranslationY = -dp(12).toFloat(), fromScale = 0.98f)
+            SpringAnimatorHelper.springReveal(topHeaderFrame, fromTranslationY = -dp(12).toFloat(), fromScale = 0.98f)
             SpringAnimatorHelper.springReveal(bottomControlDock, fromTranslationY = dp(18).toFloat(), fromScale = 0.98f)
         }
         updateLyricTunerVisibility(animate = true)
@@ -2770,6 +2765,10 @@ class NowPlayingView(
         }
         modeScrubPill.foreground = null
         modeScrubPill.setSlots(modeSlotViews)
+        modeScrubPill.onContinuousProgressChanged = { p ->
+            SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
+            applyModeProgress(p)
+        }
         modeScrubPill.onSlotPreviewChanged = { idx ->
             for (i in 0 until modeSlotViews.size) {
                 modeSlotViews[i].setSelectedState(i == idx, palette)
@@ -2777,12 +2776,11 @@ class NowPlayingView(
         }
         modeScrubPill.onSlotSelected = { idx ->
             val mode = modeSlotViews.getOrNull(idx)?.mode
-            if (mode != null && mode != displayMode) {
+            if (mode != null) {
                 setDisplayMode(mode, animate = true, syncScrub = false)
-            } else {
-                for (slot in modeSlotViews) {
-                    slot.setSelectedState(slot.mode == displayMode, palette)
-                }
+            }
+            for (slot in modeSlotViews) {
+                slot.setSelectedState(slot.mode == displayMode, palette)
             }
         }
         bottomControlDock.addView(
@@ -2856,38 +2854,105 @@ class NowPlayingView(
         addView(modalBackdrop, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
-    private fun clearPendingMorphPreDraw() {
-        val listener = activeMorphPreDrawListener ?: return
-        activeMorphPreDrawListener = null
-        if (viewTreeObserver.isAlive) {
-            viewTreeObserver.removeOnPreDrawListener(listener)
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        if (coverCard.width > 0) {
+            applyModeProgress(modeProgress)
         }
     }
 
-    private fun resetChromeMorphProperties() {
-        passiveHeader.alpha = 1f
-        passiveHeader.translationY = 0f
-        passiveHeader.scaleX = 1f
-        passiveHeader.scaleY = 1f
-        lyricsMiniHeader.alpha = 1f
-        lyricsMiniHeader.translationY = 0f
-        miniCoverFrame.translationX = 0f
-        miniCoverFrame.translationY = 0f
-        miniCoverFrame.scaleX = 1f
-        miniCoverFrame.scaleY = 1f
-        miniTitleCol.alpha = 1f
-        miniTitleCol.translationY = 0f
-        coverCard.translationX = 0f
-        coverCard.translationY = 0f
-        coverCard.scaleX = 1f
-        coverCard.scaleY = 1f
-        dockTrackRow.alpha = 1f
-        dockTrackRow.translationY = 0f
-        bottomControlDock.translationY = 0f
+    private fun offsetInContentColumn(view: View, out: IntArray) {
+        var x = 0
+        var y = 0
+        var cur: View? = view
+        while (cur != null && cur !== contentColumn) {
+            x += cur.left
+            y += cur.top
+            cur = cur.parent as? View
+        }
+        out[0] = x
+        out[1] = y
+    }
+
+    private fun applyModeProgress(progress: Float) {
+        val p = progress.coerceIn(0f, 2f)
+        modeProgress = p
+
+        val coverW = coverCard.width
+        val coverSizeDp = if (coverW > 0) coverW / density else 260f
+        var coverToMiniDx = 0f
+        var coverToMiniDy = 0f
+        var metaToMiniDx = 0f
+        var metaToMiniDy = 0f
+
+        if (coverW > 0 && topHeaderFrame.width > 0 && metadataBlock.width > 0) {
+            val miniCenterX = topHeaderFrame.left + dp(22).toFloat()
+            val miniCenterY = topHeaderFrame.top + dp(22).toFloat()
+            offsetInContentColumn(coverCard, anchorPosA)
+            val coverRestCx = anchorPosA[0] + coverCard.width * 0.5f
+            val coverRestCy = anchorPosA[1] + coverCard.height * 0.5f
+            coverToMiniDx = miniCenterX - coverRestCx
+            coverToMiniDy = miniCenterY - coverRestCy
+
+            metadataBlock.pivotX = 0f
+            metadataBlock.pivotY = metadataBlock.height * 0.5f
+            offsetInContentColumn(metadataBlock, anchorPosB)
+            val miniMetaX = topHeaderFrame.left + dp(44 + 12).toFloat()
+            val miniMetaCy = miniCenterY
+            val metaRestX = anchorPosB[0].toFloat()
+            val metaRestCy = anchorPosB[1] + metadataBlock.height * 0.5f
+            metaToMiniDx = miniMetaX - metaRestX
+            metaToMiniDy = miniMetaCy - metaRestCy
+        }
+
+        val state = ContinuousModeMorphMath.evaluate(
+            modeProgress = p,
+            coverSizeDp = coverSizeDp,
+            coverToMiniDx = coverToMiniDx,
+            coverToMiniDy = coverToMiniDy,
+            metaToMiniDx = metaToMiniDx,
+            metaToMiniDy = metaToMiniDy
+        )
+
+        coverContainer.visibility = View.VISIBLE
+        coverContainer.alpha = 1f
+        coverCard.scaleX = state.coverScale
+        coverCard.scaleY = state.coverScale
+        coverCard.translationX = state.coverTx
+        coverCard.translationY = state.coverTy
+
+        val visualRadiusPx = state.coverCornerRadiusDp * density
+        val nextOutlineRadiusPx = visualRadiusPx / state.coverScale.coerceAtLeast(0.15f)
+        if (abs(nextOutlineRadiusPx - currentCoverCornerRadiusPx) >= 0.4f) {
+            currentCoverCornerRadiusPx = nextOutlineRadiusPx
+            coverImage.invalidateOutline()
+            coverPlaceholder.invalidateOutline()
+        }
+
+        discCenterOverlay.setOverlayAlpha(state.discHoleAlpha)
+        coverAuraView.alpha = state.coverAuraAlpha
+        vinylDiscView.visibility = if (state.vinylLayerAlpha > 0.01f) View.VISIBLE else View.GONE
+        vinylDiscView.alpha = state.vinylLayerAlpha
+
+        metadataBlock.translationX = state.metadataTx
+        metadataBlock.translationY = state.metadataTy
+        metadataBlock.scaleX = state.metadataScale
+        metadataBlock.scaleY = state.metadataScale
+
+        passiveHeader.alpha = state.passiveHeaderAlpha
+        favoriteButton.alpha = state.favQueueAlpha
+        favoriteButton.isEnabled = state.favQueueAlpha > 0.5f
+        queueButton.alpha = state.favQueueAlpha
+        queueButton.isEnabled = state.favQueueAlpha > 0.5f
+
+        val showLyrics = state.lyricsAlpha > 0.01f
+        lyricsContainer.visibility = if (showLyrics) View.VISIBLE else View.GONE
+        lyricsContainer.alpha = state.lyricsAlpha
+        lyricsContainer.scaleX = state.lyricsScale
+        lyricsContainer.scaleY = state.lyricsScale
     }
 
     private fun setDisplayMode(mode: DisplayMode, animate: Boolean, syncScrub: Boolean = true) {
-        val prevMode = displayMode
         displayMode = mode
         if (syncScrub) {
             modeScrubPill.setSelectedIndex(mode.ordinal, animate = animate)
@@ -2896,153 +2961,24 @@ class NowPlayingView(
             setZenMode(false)
         }
 
-        val targetView = when (mode) {
-            DisplayMode.FULL_COVER -> coverContainer
-            DisplayMode.VINYL_DISC -> vinylDiscView
-            DisplayMode.LYRICS_FOCUS -> lyricsContainer
-        }
-        val allViews = arrayOf(coverContainer, vinylDiscView, lyricsContainer)
-        val direction = (mode.ordinal - prevMode.ordinal).coerceIn(-1, 1).toFloat()
-        val shiftPx = direction * dp(22)
-
-        val chrome = LyricsMorphSpec.resolveChromeState(mode, zenModeActive)
-        val enteringLyrics = mode == DisplayMode.LYRICS_FOCUS && prevMode != DisplayMode.LYRICS_FOCUS
-        val leavingLyrics = prevMode == DisplayMode.LYRICS_FOCUS && mode != DisplayMode.LYRICS_FOCUS
-        val morphChrome = (enteringLyrics || leavingLyrics) &&
-            animate &&
-            !SpringAnimatorHelper.isReducedMotionEnabled(context)
-
-        clearPendingMorphPreDraw()
-        SpringAnimatorHelper.cancelSpring(this, CHANNEL_CHROME_MORPH)
-
-        var oldDockTop = 0
-        var oldArtCenterX = 0f
-        var oldArtCenterY = 0f
-        var oldArtSize = 0f
-        var hasOldArtBounds = false
-        if (morphChrome && isLaidOut) {
-            oldDockTop = bottomControlDock.top
-            if (enteringLyrics && prevMode == DisplayMode.FULL_COVER && coverCard.width > 0) {
-                coverCard.getLocationInWindow(morphLocA)
-                oldArtCenterX = morphLocA[0] + coverCard.width * 0.5f
-                oldArtCenterY = morphLocA[1] + coverCard.height * 0.5f
-                oldArtSize = coverCard.width.toFloat()
-                hasOldArtBounds = true
-            } else if (leavingLyrics && mode == DisplayMode.FULL_COVER && miniCoverFrame.width > 0) {
-                miniCoverFrame.getLocationInWindow(morphLocA)
-                oldArtCenterX = morphLocA[0] + miniCoverFrame.width * 0.5f
-                oldArtCenterY = morphLocA[1] + miniCoverFrame.height * 0.5f
-                oldArtSize = miniCoverFrame.width.toFloat()
-                hasOldArtBounds = true
-            }
-        }
-
-        passiveHeader.visibility = if (chrome.showPassiveHeader) View.VISIBLE else View.GONE
-        lyricsMiniHeader.visibility = if (chrome.showMiniHeader) View.VISIBLE else View.GONE
-        dockTrackRow.visibility = if (chrome.showDockTrackRow) View.VISIBLE else View.GONE
-
-        if (morphChrome && isLaidOut) {
-            val preDraw = object : ViewTreeObserver.OnPreDrawListener {
-                override fun onPreDraw(): Boolean {
-                    if (viewTreeObserver.isAlive) {
-                        viewTreeObserver.removeOnPreDrawListener(this)
-                    }
-                    if (activeMorphPreDrawListener === this) {
-                        activeMorphPreDrawListener = null
-                    }
-                    val dockDeltaY = (oldDockTop - bottomControlDock.top).toFloat()
-                    var artDx = 0f
-                    var artDy = 0f
-                    var artFromScale = 1f
-                    var animateArtView: View? = null
-
-                    if (enteringLyrics && hasOldArtBounds && miniCoverFrame.width > 0) {
-                        miniCoverFrame.getLocationInWindow(morphLocB)
-                        val newCx = morphLocB[0] + miniCoverFrame.width * 0.5f
-                        val newCy = morphLocB[1] + miniCoverFrame.height * 0.5f
-                        artDx = oldArtCenterX - newCx
-                        artDy = oldArtCenterY - newCy
-                        artFromScale = (oldArtSize / miniCoverFrame.width.toFloat()).coerceIn(1f, 5f)
-                        animateArtView = miniCoverFrame
-                    } else if (leavingLyrics && hasOldArtBounds && coverCard.width > 0) {
-                        coverCard.getLocationInWindow(morphLocB)
-                        val newCx = morphLocB[0] + coverCard.width * 0.5f
-                        val newCy = morphLocB[1] + coverCard.height * 0.5f
-                        artDx = oldArtCenterX - newCx
-                        artDy = oldArtCenterY - newCy
-                        artFromScale = (oldArtSize / coverCard.width.toFloat()).coerceIn(0.18f, 1f)
-                        animateArtView = coverCard
-                    }
-
-                    val smooth = SpringAnimatorHelper.SPRING_SMOOTH
-                    SpringAnimatorHelper.animateSpring(
-                        key = this@NowPlayingView,
-                        start = 0f,
-                        target = 1f,
-                        stiffness = smooth.stiffness,
-                        dampingRatio = smooth.dampingRatio,
-                        channel = CHANNEL_CHROME_MORPH,
-                        onUpdate = { p ->
-                            val inv = 1f - p
-                            val clamped = p.coerceIn(0f, 1f)
-                            bottomControlDock.translationY = dockDeltaY * inv
-                            animateArtView?.let { artView ->
-                                artView.translationX = artDx * inv
-                                artView.translationY = artDy * inv
-                                val s = artFromScale + (1f - artFromScale) * p
-                                artView.scaleX = s
-                                artView.scaleY = s
-                            }
-                            if (enteringLyrics) {
-                                miniTitleCol.alpha = clamped
-                                miniTitleCol.translationY = dp(10) * inv
-                            } else {
-                                passiveHeader.alpha = clamped
-                                passiveHeader.translationY = -dp(10) * inv
-                                dockTrackRow.alpha = clamped
-                                dockTrackRow.translationY = dp(12) * inv
-                            }
-                        },
-                        onEnd = { resetChromeMorphProperties() }
-                    )
-                    return true
-                }
-            }
-            activeMorphPreDrawListener = preDraw
-            viewTreeObserver.addOnPreDrawListener(preDraw)
+        val targetProgress = mode.ordinal.toFloat()
+        SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
+        val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
+        if (!animate || !hostActive || reduced) {
+            applyModeProgress(targetProgress)
         } else {
-            resetChromeMorphProperties()
-        }
-
-        if (animate) {
-            for (v in allViews) {
-                if (v === targetView) {
-                    SpringAnimatorHelper.springReveal(
-                        v,
-                        fromTranslationX = shiftPx,
-                        fromScale = 0.96f,
-                        stiffness = SpringAnimatorHelper.SPRING_SMOOTH.stiffness,
-                        dampingRatio = SpringAnimatorHelper.SPRING_SMOOTH.dampingRatio
-                    )
-                } else if (v.visibility == View.VISIBLE) {
-                    SpringAnimatorHelper.springDismiss(
-                        v,
-                        toTranslationX = -shiftPx * 0.6f,
-                        toScale = 0.96f,
-                        stiffness = SpringAnimatorHelper.SPRING_SMOOTH.stiffness,
-                        dampingRatio = SpringAnimatorHelper.SPRING_SMOOTH.dampingRatio
-                    )
-                }
-            }
-        } else {
-            for (v in allViews) {
-                SpringAnimatorHelper.cancelSpring(v)
-                v.visibility = if (v === targetView) View.VISIBLE else View.GONE
-                v.alpha = if (v === targetView) 1f else 0f
-                v.scaleX = 1f
-                v.scaleY = 1f
-                v.translationX = 0f
-            }
+            val smooth = SpringAnimatorHelper.SPRING_SMOOTH
+            SpringAnimatorHelper.animateSpring(
+                key = this,
+                start = modeProgress,
+                target = targetProgress,
+                stiffness = smooth.stiffness,
+                dampingRatio = smooth.dampingRatio,
+                valueThreshold = 0.002f,
+                channel = CHANNEL_MODE_MORPH,
+                onUpdate = { p -> applyModeProgress(p) },
+                onEnd = { applyModeProgress(targetProgress) }
+            )
         }
 
         if (::lyricsAdapter.isInitialized) {
@@ -4057,6 +3993,53 @@ class NowPlayingView(
         }
     }
 
+    private class DiscCenterOverlayView(context: Context) : View(context) {
+        private val density = resources.displayMetrics.density
+        private var overlayAlpha: Float = 0f
+        private val groovePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.0f * density
+            color = 0x22FFFFFF
+        }
+        private val holePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xFF0A0C11.toInt()
+        }
+        private val spindleRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2.0f * density
+            color = 0xB8E0E6F0.toInt()
+        }
+
+        init {
+            isClickable = false
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            alpha = 0f
+            visibility = GONE
+        }
+
+        fun setOverlayAlpha(value: Float) {
+            val clamped = value.coerceIn(0f, 1f)
+            if (abs(overlayAlpha - clamped) < 0.004f) return
+            overlayAlpha = clamped
+            alpha = clamped
+            visibility = if (clamped > 0.01f) VISIBLE else GONE
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            if (overlayAlpha <= 0.01f || width <= 0 || height <= 0) return
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            val r = min(width, height) * 0.5f
+            canvas.drawCircle(cx, cy, r * 0.88f, groovePaint)
+            canvas.drawCircle(cx, cy, r * 0.66f, groovePaint)
+            val holeR = (r * 0.09f).coerceAtLeast(6f * density)
+            canvas.drawCircle(cx, cy, holeR, holePaint)
+            canvas.drawCircle(cx, cy, holeR, spindleRingPaint)
+        }
+    }
+
     private class CoverAuraView(context: Context) : View(context) {
         private val radialShader = RadialGradient(
             0f,
@@ -4200,8 +4183,8 @@ class NowPlayingView(
         const val CHANNEL_PLAY_DRAG = 21
         const val CHANNEL_AMOLED = 22
         const val CHANNEL_ARTIST_SLIDE = 23
-        const val CHANNEL_CHROME_MORPH = 24
         const val CHANNEL_COVER_DRAG = 25
         const val CHANNEL_POPOVER = 27
+        const val CHANNEL_MODE_MORPH = 28
     }
 }

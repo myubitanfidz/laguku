@@ -194,6 +194,7 @@ class InteractiveGlassScrubView(
 
     var onSlotPreviewChanged: ((Int) -> Unit)? = null
     var onSlotSelected: ((Int) -> Unit)? = null
+    var onContinuousProgressChanged: ((Float) -> Unit)? = null
 
     private val density = resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
@@ -477,6 +478,7 @@ class InteractiveGlassScrubView(
                     val clampedCenter = ScrubMath.computeRubberBand(event.x, firstC, lastC, maxOvershootPx)
                     capsuleCenterX = clampedCenter
                     capsuleWidth = ScrubMath.interpolateSlotWidth(clampedCenter, slotCenters, slotWidths)
+                    onContinuousProgressChanged?.invoke(computeContinuousProgress(clampedCenter))
                     indicatorGlass.setMotionState(vx, touchActive = true)
                     val stretch = SpringAnimatorHelper.GelPhysicsMath.computeConstantVolumeStretch(vx, reduced)
                     val squash = SpringAnimatorHelper.GelPhysicsMath.computeConstantVolumeSquash(stretch)
@@ -552,6 +554,22 @@ class InteractiveGlassScrubView(
     override fun onDetachedFromWindow() {
         cancelActiveInteractions()
         super.onDetachedFromWindow()
+    }
+
+    private fun computeContinuousProgress(centerX: Float): Float {
+        val count = slotCenters.size
+        if (count <= 1) return 0f
+        if (centerX <= slotCenters[0]) return 0f
+        if (centerX >= slotCenters[count - 1]) return (count - 1).toFloat()
+        for (i in 0 until count - 1) {
+            val c0 = slotCenters[i]
+            val c1 = slotCenters[i + 1]
+            if (centerX in c0..c1) {
+                val span = (c1 - c0).coerceAtLeast(1f)
+                return i.toFloat() + ((centerX - c0) / span).coerceIn(0f, 1f)
+            }
+        }
+        return (count - 1).toFloat()
     }
 
     private fun moveCapsuleToSlot(index: Int, animate: Boolean) {

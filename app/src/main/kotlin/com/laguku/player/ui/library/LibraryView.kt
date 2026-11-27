@@ -1243,7 +1243,7 @@ class LibraryView(
 
     private fun runVisibleRowsStagger() {
         if (!hostActive || SpringAnimatorHelper.isReducedMotionEnabled(context)) return
-        val visibleCount = minOf(recyclerView.childCount, 12)
+        val visibleCount = minOf(recyclerView.childCount, PageMotionSpec.LIBRARY_STAGGER_MAX_ITEMS)
         val entryOffsetPx = PageMotionSpec.LIBRARY_ROW_ENTRY_OFFSET_DP * density
         for (i in 0 until visibleCount) {
             val child = recyclerView.getChildAt(i) ?: continue
