@@ -385,7 +385,7 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         }
     }
 
-    override fun onShufflePlayAll(tracks: List<Track>) {
+    private fun onShufflePlayAll(tracks: List<Track>) {
         if (tracks.isEmpty()) return
         currentActiveQueue = tracks
         nowPlayingView.setQueueSnapshot(tracks)

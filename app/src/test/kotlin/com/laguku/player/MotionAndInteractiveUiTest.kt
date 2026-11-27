@@ -888,4 +888,24 @@ class MotionAndInteractiveUiTest {
         val adapterSource = lvSource.substringAfter("private class LibraryAdapter")
         assertFalse(adapterSource.contains("contentCardColor"))
     }
+
+    @Test
+    fun libraryLayout_relocatesHeaderControlsRemovesShuffleAllAndRaisesNavbar() {
+        assertFalse(LibraryView.LibraryLayoutSpec.HAS_SHUFFLE_ALL_BUTTON)
+        assertEquals(9f, LibraryView.LibraryLayoutSpec.ROW_SPACING_DP, 0.0001f)
+        assertEquals(18f, LibraryView.LibraryLayoutSpec.ROW_CORNER_RADIUS_DP, 0.0001f)
+        assertEquals(40f, LibraryView.LibraryLayoutSpec.HEADER_BUTTON_HEIGHT_DP, 0.0001f)
+        assertEquals(8f, LibraryView.LibraryLayoutSpec.HEADER_BUTTON_GAP_DP, 0.0001f)
+        assertTrue(LibraryView.LibraryLayoutSpec.NAVBAR_BOTTOM_OFFSET_DP in 28f..36f)
+        assertTrue(LibraryView.LibraryLayoutSpec.MINI_PLAYER_TO_NAV_GAP_DP in 10f..12f)
+        assertTrue(LibraryView.LibraryLayoutSpec.GLASS_RIM_WIDTH_DP in 0.9f..1.0f)
+
+        val lvSource = File("src/main/kotlin/com/laguku/player/ui/library/LibraryView.kt").readText()
+        assertFalse(lvSource.contains("shuffleAllPill"))
+        assertFalse(lvSource.contains("quickActionRow"))
+        assertFalse(lvSource.contains("shuffleAllGlass"))
+        assertTrue(lvSource.contains("collectionBtn"))
+        assertTrue(lvSource.contains("utilitiesBtn"))
+        assertTrue(lvSource.contains("bottomOverlay"))
+    }
 }

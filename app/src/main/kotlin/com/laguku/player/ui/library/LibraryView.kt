@@ -77,7 +77,6 @@ class LibraryView(
 
     interface Callbacks {
         fun onPlayTracks(tracks: List<Track>, startIndex: Int)
-        fun onShufflePlayAll(tracks: List<Track>)
         fun onTogglePlayPause()
         fun onNextTrack()
         fun onPreviousTrack()
@@ -96,6 +95,17 @@ class LibraryView(
     }
 
     enum class Tab { SONGS, FOLDERS, ALBUMS, ARTISTS, PLAYLISTS }
+
+    object LibraryLayoutSpec {
+        const val ROW_SPACING_DP = 9f
+        const val ROW_CORNER_RADIUS_DP = 18f
+        const val HEADER_BUTTON_HEIGHT_DP = 40f
+        const val HEADER_BUTTON_GAP_DP = 8f
+        const val NAVBAR_BOTTOM_OFFSET_DP = 32f
+        const val MINI_PLAYER_TO_NAV_GAP_DP = 11f
+        const val GLASS_RIM_WIDTH_DP = 0.95f
+        const val HAS_SHUFFLE_ALL_BUTTON = false
+    }
 
     object NavBarScrollMath {
         const val COMPACT_SCALE = 0.94f
@@ -151,13 +161,20 @@ class LibraryView(
     private var drillDownTracks: List<Track>? = null
     private var pinnedFolderPaths: Set<String> = emptySet()
 
-    private val mainColumn = LinearLayout(context)
+    private val contentColumn = LinearLayout(context)
 
-    // Top Passive Header
+    // Top Header (Title left + Koleksi & Utilitas glass controls top-right)
     private val headerTitleView = TextView(context)
     private val headerSubtitleView = TextView(context)
+    private val drillBackBtn = TextView(context)
+    private val collectionBtn = LinearLayout(context)
+    private val collectionIcon = ImageView(context)
+    private val collectionLabel = TextView(context)
+    private val collectionGlass = LiquidGlassDrawable(context, 20f, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
+    private val utilitiesBtn = ImageButton(context)
+    private val utilitiesGlass = LiquidGlassDrawable(context, 20f, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
 
-    // Content list (top-to-middle)
+    // Content list (full height, flowing behind bottom overlay)
     private val listContainer = FrameLayout(context)
     private val recyclerView = RecyclerView(context)
     private val emptyStateView = TextView(context)
@@ -174,12 +191,12 @@ class LibraryView(
         onThumbDecoded = { scheduleBackdropSample() }
     )
 
-    // Bottom Dock (Thumb-Zone)
-    private val bottomDock = LinearLayout(context)
+    // Raised Floating Bottom Overlay (Thumb-Zone)
+    private val bottomOverlay = LinearLayout(context)
 
-    // Floating Mini Player Pill (locked directly above quick action + bottom tabs)
+    // Floating Mini Player Pill (11dp above raised bottom navbar)
     private val miniPlayerPill = FrameLayout(context)
-    private val miniPlayerGlass = LiquidGlassDrawable(context, 22f)
+    private val miniPlayerGlass = LiquidGlassDrawable(context, 22f, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
     private val miniCoverCard = FrameLayout(context)
     private val miniCoverPlaceholder = ImageView(context)
     private val miniCoverImage = ImageView(context)
@@ -188,21 +205,9 @@ class LibraryView(
     private val miniPlayPauseBtn = ImageButton(context)
     private val miniProgressBar = MiniProgressBarView(context)
 
-    // Inline Search Box (inside bottom dock for thumb reach)
+    // Inline Search Box (above mini player)
     private val searchBox = EditText(context)
-    private val searchGlass = LiquidGlassDrawable(context, 18f)
-
-    // Quick Action Strip (Putar Acak Semua + Cari + Drill-down back / .m3u8 actions)
-    private val quickActionRow = LinearLayout(context)
-    private val drillBackBtn = TextView(context)
-    private val shuffleAllPill = LinearLayout(context)
-    private val shuffleAllIcon = ImageView(context)
-    private val shuffleAllText = TextView(context)
-    private val shuffleAllGlass = LiquidGlassDrawable(context, 24f)
-
-    private val utilitiesPill = LinearLayout(context)
-    private val utilitiesIcon = ImageView(context)
-    private val utilitiesGlass = LiquidGlassDrawable(context, 24f)
+    private val searchGlass = LiquidGlassDrawable(context, 18f, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
 
     private val playlistActionsRow = LinearLayout(context)
     private val importBtn = TextView(context)
@@ -211,9 +216,9 @@ class LibraryView(
 
     // Bottom 5-tab interactive glass scrub bar + detached circular Search capsule
     private val bottomNavRow = LinearLayout(context)
-    private val bottomScrubBar = InteractiveGlassScrubView(context, 24f)
+    private val bottomScrubBar = InteractiveGlassScrubView(context, 24f, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
     private val searchCapsuleBtn = ImageButton(context)
-    private val searchCapsuleGlass = LiquidGlassDrawable(context, 28f)
+    private val searchCapsuleGlass = LiquidGlassDrawable(context, 28f, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
     private val tabViews = ArrayList<TabItemView>(5)
     private var isNavBarCompact: Boolean = false
 
@@ -249,7 +254,7 @@ class LibraryView(
         selectTab(Tab.SONGS)
     }
 
-    fun getUtilitiesAnchorView(): View = utilitiesPill
+    fun getUtilitiesAnchorView(): View = utilitiesBtn
 
     fun setHostActive(active: Boolean) {
         hostActive = active
@@ -270,12 +275,14 @@ class LibraryView(
     }
 
     fun applySystemInsets(topPx: Int, bottomPx: Int) {
-        mainColumn.setPadding(
+        contentColumn.setPadding(dp(16), topPx + dp(10), dp(16), 0)
+        bottomOverlay.setPadding(
             dp(16),
-            topPx + dp(10),
+            0,
             dp(16),
-            bottomPx + dp(10)
+            bottomPx + (LibraryLayoutSpec.NAVBAR_BOTTOM_OFFSET_DP * density).toInt()
         )
+        recyclerView.setPadding(0, dp(4), 0, bottomPx + dp(196))
     }
 
     fun setPalette(newPalette: CoverPalette) {
@@ -354,7 +361,7 @@ class LibraryView(
     fun setGlassTransparency(level: Float) {
         searchGlass.setContinuousTransparency(level)
         (drillBackBtn.background as? LiquidGlassDrawable)?.setContinuousTransparency(level)
-        shuffleAllGlass.setContinuousTransparency(level)
+        collectionGlass.setContinuousTransparency(level)
         searchCapsuleGlass.setContinuousTransparency(level)
         utilitiesGlass.setContinuousTransparency(level)
         (permissionGrantBtn.background as? LiquidGlassDrawable)?.setContinuousTransparency(level)
@@ -369,7 +376,7 @@ class LibraryView(
     fun setAccessibilityFlags(flags: LiquidGlassDrawable.AccessibilityFlags) {
         searchGlass.setAccessibilityFlags(flags)
         (drillBackBtn.background as? LiquidGlassDrawable)?.setAccessibilityFlags(flags)
-        shuffleAllGlass.setAccessibilityFlags(flags)
+        collectionGlass.setAccessibilityFlags(flags)
         searchCapsuleGlass.setAccessibilityFlags(flags)
         utilitiesGlass.setAccessibilityFlags(flags)
         (permissionGrantBtn.background as? LiquidGlassDrawable)?.setAccessibilityFlags(flags)
@@ -472,14 +479,22 @@ class LibraryView(
     }
 
     private fun buildUi() {
-        mainColumn.orientation = LinearLayout.VERTICAL
-        mainColumn.setPadding(dp(16), dp(10), dp(16), dp(10))
-        addView(mainColumn, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        clipChildren = false
+        clipToPadding = false
+        contentColumn.orientation = LinearLayout.VERTICAL
+        contentColumn.setPadding(dp(16), dp(10), dp(16), 0)
+        addView(contentColumn, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-        // 1. Top Passive Header (zero buttons in top corners)
-        val headerBox = LinearLayout(context).apply {
+        // 1. Header: Laguku title left + Koleksi & Utilitas top-right
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), 0, dp(4), dp(8))
+            clipChildren = false
+            clipToPadding = false
+        }
+        val headerTitleCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), 0, dp(4), dp(6))
         }
         headerTitleView.apply {
             text = context.getString(R.string.app_name)
@@ -496,11 +511,88 @@ class LibraryView(
             ellipsize = TextUtils.TruncateAt.END
             visibility = View.GONE
         }
-        headerBox.addView(headerTitleView)
-        headerBox.addView(headerSubtitleView)
-        mainColumn.addView(headerBox, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        val pillOutlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                val radius = minOf(20f * density, view.height * 0.5f)
+                outline.setRoundRect(0, 0, view.width, view.height, radius)
+            }
+        }
+        drillBackBtn.apply {
+            text = "\u2190 ${context.getString(R.string.back_to_list)}"
+            setTextColor(0xFFFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(36)
+            background = LiquidGlassDrawable(context, 18f, palette, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
+            elevation = 0f
+            outlineProvider = pillOutlineProvider
+            clipToOutline = true
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            visibility = View.GONE
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
+            setOnClickListener {
+                drillDownTitle = null
+                drillDownTracks = null
+                rebuildDisplayedEntries()
+            }
+        }
+        headerTitleCol.addView(headerTitleView)
+        headerTitleCol.addView(headerSubtitleView)
+        headerTitleCol.addView(
+            drillBackBtn,
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)).apply { topMargin = dp(6) }
+        )
 
-        // 2. Top-to-Middle RecyclerView + Swipe-to-Queue + Empty + Permission Card
+        val btnH = (LibraryLayoutSpec.HEADER_BUTTON_HEIGHT_DP * density).toInt()
+        val btnGap = (LibraryLayoutSpec.HEADER_BUTTON_GAP_DP * density).toInt()
+        collectionBtn.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = collectionGlass
+            elevation = 0f
+            outlineProvider = pillOutlineProvider
+            clipToOutline = true
+            contentDescription = context.getString(R.string.collection_label)
+            setPadding(dp(12), 0, dp(14), 0)
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT, collectionGlass)
+            setOnClickListener { openCollectionFavorites() }
+        }
+        collectionIcon.apply {
+            setImageResource(R.drawable.ic_favorite)
+            imageTintList = ColorStateList.valueOf(palette.accentGlow)
+        }
+        collectionLabel.apply {
+            text = context.getString(R.string.collection_label)
+            setTextColor(0xFFFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            maxLines = 1
+            setPadding(dp(6), 0, 0, 0)
+        }
+        collectionBtn.addView(collectionIcon, LinearLayout.LayoutParams(dp(16), dp(16)))
+        collectionBtn.addView(collectionLabel, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+
+        utilitiesBtn.apply {
+            setImageResource(R.drawable.ic_utilities)
+            imageTintList = ColorStateList.valueOf(0xFFFFFFFF.toInt())
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            background = utilitiesGlass
+            elevation = 0f
+            outlineProvider = pillOutlineProvider
+            clipToOutline = true
+            contentDescription = context.getString(R.string.utilities_short)
+            setPadding(dp(11), dp(11), dp(11), dp(11))
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT, utilitiesGlass)
+            setOnClickListener { callbacks.onOpenUtilitiesClicked() }
+        }
+
+        headerRow.addView(headerTitleCol, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        headerRow.addView(collectionBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, btnH))
+        headerRow.addView(utilitiesBtn, LinearLayout.LayoutParams(btnH, btnH).apply { marginStart = btnGap })
+        contentColumn.addView(headerRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        // 2. Full-height RecyclerView + Swipe-to-Queue + Empty + Permission Card
         recyclerView.apply {
             layoutManager = LinearLayoutManager(context)
             adapter = listAdapter
@@ -509,7 +601,7 @@ class LibraryView(
             clipToPadding = false
             isVerticalFadingEdgeEnabled = true
             setFadingEdgeLength(dp(28))
-            setPadding(0, dp(4), 0, dp(12))
+            setPadding(0, dp(4), 0, dp(196))
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                     val nextCompact = NavBarScrollMath.resolveCompactState(isNavBarCompact, dy)
@@ -557,27 +649,23 @@ class LibraryView(
         listContainer.addView(recyclerView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         listContainer.addView(emptyStateView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         listContainer.addView(permissionCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
-        mainColumn.addView(listContainer, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        contentColumn.addView(listContainer, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // 3. Bottom Dock (Thumb-Zone)
-        bottomDock.apply {
+        // 3. Raised Floating Bottom Overlay (Thumb-Zone)
+        bottomOverlay.apply {
             orientation = LinearLayout.VERTICAL
             background = null
             elevation = 0f
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(16), 0, dp(16), (LibraryLayoutSpec.NAVBAR_BOTTOM_OFFSET_DP * density).toInt())
         }
-        mainColumn.addView(bottomDock, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-
-        // 3a. Floating Mini Player locked directly above bottom action/nav area
-        buildMiniPlayer()
-        bottomDock.addView(
-            miniPlayerPill,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(64)).apply {
-                topMargin = dp(6)
-                bottomMargin = dp(8)
-            }
+        addView(
+            bottomOverlay,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
         )
 
-        // 3b. Collapsible Inline Search Input (thumb-reachable)
+        // 3a. Collapsible Inline Search Input
         searchBox.apply {
             hint = context.getString(R.string.search_hint)
             setHintTextColor(0x80FFFFFF.toInt())
@@ -597,14 +685,14 @@ class LibraryView(
                 }
             })
         }
-        bottomDock.addView(
+        bottomOverlay.addView(
             searchBox,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
             }
         )
 
-        // 3c. Playlist .m3u8 actions (when Playlist tab active at top level)
+        // 3b. Playlist .m3u8 actions (when Playlist tab active at top level)
         playlistActionsRow.apply {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
@@ -621,23 +709,23 @@ class LibraryView(
         playlistActionsRow.addView(importBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
         playlistActionsRow.addView(exportBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
         playlistActionsRow.addView(createPlaylistBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
-        bottomDock.addView(
+        bottomOverlay.addView(
             playlistActionsRow,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
             }
         )
 
-        // 3d. Quick Action Strip (Putar Acak Semua + Cari + optional drill-down Kembali)
-        buildQuickActionRow()
-        bottomDock.addView(
-            quickActionRow,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(8)
+        // 3c. Floating Mini Player Pill sitting 11dp directly above the raised Navbar
+        buildMiniPlayer()
+        bottomOverlay.addView(
+            miniPlayerPill,
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(64)).apply {
+                bottomMargin = (LibraryLayoutSpec.MINI_PLAYER_TO_NAV_GAP_DP * density).toInt()
             }
         )
 
-        // 3e. Bottom 5-Tab Interactive Glass Scrub Navigation + Detached Circular Search Capsule
+        // 3d. Bottom 5-Tab Interactive Glass Scrub Navigation + Detached Circular Search Capsule
         buildBottomTabBar()
         bottomNavRow.apply {
             orientation = LinearLayout.HORIZONTAL
@@ -660,7 +748,7 @@ class LibraryView(
             }
             clipToOutline = true
             setPadding(dp(16), dp(16), dp(16), dp(16))
-            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
+            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT, searchCapsuleGlass)
             setOnClickListener { toggleSearchBar() }
         }
         bottomNavRow.addView(
@@ -671,114 +759,22 @@ class LibraryView(
             searchCapsuleBtn,
             LinearLayout.LayoutParams(dp(56), dp(56))
         )
-        bottomDock.addView(
+        bottomOverlay.addView(
             bottomNavRow,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         )
     }
 
-    private fun buildQuickActionRow() {
-        val pillOutlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                val radius = minOf(24f * density, view.height * 0.5f)
-                outline.setRoundRect(0, 0, view.width, view.height, radius)
-            }
+    private fun openCollectionFavorites() {
+        val prefs = context.getSharedPreferences("laguku_prefs", Context.MODE_PRIVATE)
+        val favKeys = prefs.getStringSet("favorite_paths", emptySet()).orEmpty()
+        val favTracks = allTracks.filter { track ->
+            val key = track.path.ifBlank { "id:${track.id}" }
+            favKeys.contains(key)
         }
-        quickActionRow.apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = null
-            elevation = 0f
-            clipChildren = false
-            clipToPadding = false
-        }
-
-        drillBackBtn.apply {
-            text = "\u2190 ${context.getString(R.string.back_to_list)}"
-            setTextColor(0xFFFFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            gravity = Gravity.CENTER
-            minimumHeight = dp(48)
-            background = LiquidGlassDrawable(context, 24f, palette)
-            elevation = 0f
-            outlineProvider = pillOutlineProvider
-            clipToOutline = true
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            visibility = View.GONE
-            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
-            setOnClickListener {
-                drillDownTitle = null
-                drillDownTracks = null
-                rebuildDisplayedEntries()
-            }
-        }
-
-        shuffleAllPill.apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            minimumHeight = dp(48)
-            background = shuffleAllGlass
-            elevation = 0f
-            outlineProvider = pillOutlineProvider
-            clipToOutline = true
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.WIDE)
-            setOnClickListener {
-                val targetTracks = drillDownTracks ?: allTracks
-                if (targetTracks.isNotEmpty()) {
-                    callbacks.onShufflePlayAll(targetTracks)
-                }
-            }
-        }
-        shuffleAllIcon.apply {
-            setImageResource(R.drawable.ic_shuffle)
-            imageTintList = ColorStateList.valueOf(palette.accentGlow)
-        }
-        shuffleAllText.apply {
-            text = context.getString(R.string.shuffle_all)
-            setTextColor(0xFFFFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(8), 0, 0, 0)
-        }
-        shuffleAllPill.addView(shuffleAllIcon, LinearLayout.LayoutParams(dp(18), dp(18)))
-        shuffleAllPill.addView(shuffleAllText, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-
-        utilitiesPill.apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            minimumHeight = dp(48)
-            minimumWidth = dp(48)
-            background = utilitiesGlass
-            elevation = 0f
-            outlineProvider = pillOutlineProvider
-            clipToOutline = true
-            contentDescription = context.getString(R.string.utilities_short)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
-            setOnClickListener { callbacks.onOpenUtilitiesClicked() }
-        }
-        utilitiesIcon.apply {
-            setImageResource(R.drawable.ic_utilities)
-            imageTintList = ColorStateList.valueOf(0xFFFFFFFF.toInt())
-        }
-        utilitiesPill.addView(utilitiesIcon, LinearLayout.LayoutParams(dp(18), dp(18)))
-
-        quickActionRow.addView(
-            drillBackBtn,
-            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(48)).apply { marginEnd = dp(8) }
-        )
-        quickActionRow.addView(
-            shuffleAllPill,
-            LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(8) }
-        )
-        quickActionRow.addView(
-            utilitiesPill,
-            LinearLayout.LayoutParams(dp(48), dp(48))
-        )
+        drillDownTitle = context.getString(R.string.collection_label)
+        drillDownTracks = favTracks
+        rebuildDisplayedEntries()
     }
 
     private fun buildPermissionCard() {
@@ -1381,14 +1377,21 @@ class LibraryView(
 
     private fun applyPalette(newPalette: CoverPalette) {
         searchGlass.setPalette(newPalette)
-        (drillBackBtn.background as? LiquidGlassDrawable)?.setPalette(newPalette)
-        shuffleAllGlass.setPalette(newPalette)
-        shuffleAllGlass.setTintProfile(baseFraction = 0.34f, accentFraction = 0.45f, preferAccentGlow = true)
-        shuffleAllIcon.imageTintList = ColorStateList.valueOf(newPalette.accentGlow)
+        searchGlass.setPureLiquidColor(dualColors.pureLiquidTint)
+        (drillBackBtn.background as? LiquidGlassDrawable)?.apply {
+            setPalette(newPalette)
+            setPureLiquidColor(dualColors.pureLiquidTint)
+        }
+        collectionGlass.setPalette(newPalette)
+        collectionGlass.setPureLiquidColor(dualColors.pureLiquidTint)
+        collectionGlass.applyRowTier(LiquidGlassDrawable.SurfaceTier.CHROME)
+        collectionIcon.imageTintList = ColorStateList.valueOf(newPalette.accentGlow)
         searchCapsuleGlass.setPalette(newPalette)
-        searchCapsuleGlass.setTintProfile(baseFraction = 0.56f, accentFraction = 0.10f, preferAccentGlow = false)
+        searchCapsuleGlass.setPureLiquidColor(dualColors.pureLiquidTint)
+        searchCapsuleGlass.applyRowTier(LiquidGlassDrawable.SurfaceTier.CHROME)
         utilitiesGlass.setPalette(newPalette)
-        utilitiesGlass.setTintProfile(baseFraction = 0.56f, accentFraction = 0.10f, preferAccentGlow = false)
+        utilitiesGlass.setPureLiquidColor(dualColors.pureLiquidTint)
+        utilitiesGlass.applyRowTier(LiquidGlassDrawable.SurfaceTier.CHROME)
         if (searchBox.visibility == View.VISIBLE) {
             searchCapsuleBtn.imageTintList = ColorStateList.valueOf(newPalette.accentGlow)
         }
@@ -1398,7 +1401,7 @@ class LibraryView(
         (createPlaylistBtn.background as? LiquidGlassDrawable)?.setPalette(newPalette)
         miniPlayerGlass.setPalette(newPalette)
         miniPlayerGlass.setPureLiquidColor(dualColors.pureLiquidTint)
-        miniPlayerGlass.setTintProfile(baseFraction = 0.48f, accentFraction = 0.24f, preferAccentGlow = true)
+        miniPlayerGlass.applyRowTier(LiquidGlassDrawable.SurfaceTier.ACTIVE_ROW)
         miniProgressBar.setAccentColor(newPalette.accentGlow)
         bottomScrubBar.setPalette(newPalette)
         for (item in tabViews) {

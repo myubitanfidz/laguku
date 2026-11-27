@@ -30,7 +30,8 @@ import kotlin.math.roundToInt
  */
 class InteractiveGlassScrubView(
     context: Context,
-    cornerRadiusDp: Float = 24f
+    cornerRadiusDp: Float = 24f,
+    rimWidthDp: Float = 0.95f
 ) : FrameLayout(context) {
 
     object AbLoopAndTempoMath {
@@ -200,8 +201,8 @@ class InteractiveGlassScrubView(
     private val verticalPaddingPx = (5f * density).toInt()
     private val horizontalPaddingPx = (6f * density).toInt()
 
-    private val containerGlass = LiquidGlassDrawable(context, cornerRadiusDp)
-    private val indicatorGlass = LiquidGlassDrawable(context, (cornerRadiusDp - 6f).coerceAtLeast(14f))
+    private val containerGlass = LiquidGlassDrawable(context, cornerRadiusDp, rimWidthDp = rimWidthDp)
+    private val indicatorGlass = LiquidGlassDrawable(context, (cornerRadiusDp - 6f).coerceAtLeast(14f), rimWidthDp = rimWidthDp)
     private val indicatorBounds = Rect()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val dwellController = ScrubDwellController()
@@ -297,6 +298,8 @@ class InteractiveGlassScrubView(
     fun setPalette(palette: CoverPalette) {
         containerGlass.setPalette(palette)
         indicatorGlass.setPalette(palette)
+        containerGlass.setPureLiquidColor(palette.vividPrimary)
+        indicatorGlass.setPureLiquidColor(palette.vividPrimary)
         abMarkerPaint.color = (0xE0 shl 24) or (palette.accentGlow and 0x00FFFFFF)
         abSpanPaint.color = (0x26 shl 24) or (palette.accentGlow and 0x00FFFFFF)
         invalidate()

@@ -88,6 +88,7 @@
     <string name="utility_menu_title">Kontrol Audio</string>
     <string name="cd_utility_menu">Menu kontrol audio</string>
     <string name="utilities_short">Utilitas</string>
+    <string name="collection_label">Koleksi</string>
     <string name="lyric_offset_save">Simpan</string>
     <string name="cd_lyric_tuner">Atur Sinkron &amp; Posisi Lirik</string>
     <string name="lyric_anchor_top">Atas 28%</string>
