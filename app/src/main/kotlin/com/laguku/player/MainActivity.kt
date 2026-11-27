@@ -319,6 +319,7 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
 
     override fun onTrackChanged(track: Track?) {
         nowPlayingView.onTrackChanged(track)
+        libraryView.setActiveTrack(track)
         libraryView.updateMiniPlayer(track, audioEngine?.isPlaying() == true, lastDisplayCover)
         val userOff = track?.path?.takeIf { it.isNotBlank() }?.let { stateStore?.getLyricOffsetMs(it) } ?: 0L
         val btOff = playbackBinder?.getService()?.getActiveBtLatencyOffsetMs() ?: 0L

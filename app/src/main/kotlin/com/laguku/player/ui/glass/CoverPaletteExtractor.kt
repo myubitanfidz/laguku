@@ -19,15 +19,85 @@ object CoverPaletteExtractor {
     private const val DEFAULT_DEEP_BACKDROP = 0xFF080A0F.toInt()
     private const val DEFAULT_ACCENT_GLOW = 0xFF6BE2C4.toInt()
     private const val DEFAULT_GLASS_TINT = 0xFF24344D.toInt()
+    private const val DEFAULT_VIVID_PRIMARY = 0xFF3BD4B8.toInt()
 
     private const val HIST_SIZE = 4096 // 12-bit quantized RGB (4 + 4 + 4 bits)
     private const val SAMPLE_SIZE = 64
+
+    object DualColorPathMath {
+        data class DualColorChannels(
+            val matteTop: Int,
+            val matteBottom: Int,
+            val matteAmbientGlow: Int,
+            val pureLiquidTint: Int,
+            val pureLiquidRimAccent: Int
+        )
+
+        fun extractChannels(palette: CoverPalette): DualColorChannels {
+            val deepHsv = FloatArray(3)
+            rgbToHsv(
+                (palette.deepBackdrop ushr 16) and 0xFF,
+                (palette.deepBackdrop ushr 8) and 0xFF,
+                palette.deepBackdrop and 0xFF,
+                deepHsv
+            )
+            val vividHsv = FloatArray(3)
+            rgbToHsv(
+                (palette.vividPrimary ushr 16) and 0xFF,
+                (palette.vividPrimary ushr 8) and 0xFF,
+                palette.vividPrimary and 0xFF,
+                vividHsv
+            )
+            val matteHue = if (deepHsv[1] > 0.08f) deepHsv[0] else vividHsv[0]
+            val matteTop = hsvToRgb(
+                hue = matteHue,
+                sat = deepHsv[1].coerceIn(0.10f, 0.26f),
+                value = 0.13f
+            )
+            val matteBottom = hsvToRgb(
+                hue = matteHue,
+                sat = deepHsv[1].coerceIn(0.08f, 0.22f),
+                value = 0.065f
+            )
+            val matteAmbientGlow = hsvToRgb(
+                hue = vividHsv[0],
+                sat = vividHsv[1].coerceIn(0.14f, 0.28f),
+                value = 0.15f
+            )
+            // Path B: vivid cover color untouched by matte desaturation/darkening
+            val pureLiquidTint = hsvToRgb(
+                hue = vividHsv[0],
+                sat = vividHsv[1].coerceIn(0.55f, 0.95f),
+                value = vividHsv[2].coerceIn(0.58f, 0.92f)
+            )
+            return DualColorChannels(
+                matteTop = matteTop,
+                matteBottom = matteBottom,
+                matteAmbientGlow = matteAmbientGlow,
+                pureLiquidTint = pureLiquidTint,
+                pureLiquidRimAccent = palette.accentGlow
+            )
+        }
+
+        fun colorSaturation(argb: Int): Float {
+            val hsv = FloatArray(3)
+            rgbToHsv((argb ushr 16) and 0xFF, (argb ushr 8) and 0xFF, argb and 0xFF, hsv)
+            return hsv[1]
+        }
+
+        fun colorValue(argb: Int): Float {
+            val hsv = FloatArray(3)
+            rgbToHsv((argb ushr 16) and 0xFF, (argb ushr 8) and 0xFF, argb and 0xFF, hsv)
+            return hsv[2]
+        }
+    }
 
     fun defaultPalette(): CoverPalette {
         return CoverPalette(
             deepBackdrop = DEFAULT_DEEP_BACKDROP,
             accentGlow = DEFAULT_ACCENT_GLOW,
-            glassTint = DEFAULT_GLASS_TINT
+            glassTint = DEFAULT_GLASS_TINT,
+            vividPrimary = DEFAULT_VIVID_PRIMARY
         )
     }
 
@@ -153,10 +223,17 @@ object CoverPaletteExtractor {
             value = 0.30f
         )
 
+        val vividPrimary = hsvToRgb(
+            hue = accentHsv[0],
+            sat = accentHsv[1].coerceIn(0.58f, 0.95f),
+            value = accentHsv[2].coerceIn(0.58f, 0.92f)
+        )
+
         return CoverPalette(
             deepBackdrop = deepBackdrop,
             accentGlow = accentGlow,
-            glassTint = glassTint
+            glassTint = glassTint,
+            vividPrimary = vividPrimary
         )
     }
 

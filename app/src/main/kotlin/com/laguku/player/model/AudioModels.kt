@@ -92,7 +92,12 @@ data class ParsedLyrics(
     val offsetMs: Long = 0L,
     val source: LyricSource = LyricSource.NONE
 )
-data class CoverPalette(val deepBackdrop: Int, val accentGlow: Int, val glassTint: Int)
+data class CoverPalette(
+    val deepBackdrop: Int,
+    val accentGlow: Int,
+    val glassTint: Int,
+    val vividPrimary: Int = accentGlow
+)
 
 data class AudioDspConfig(
     val eqEnabled: Boolean = false,

@@ -50,6 +50,52 @@ class LiquidGlassDrawable(
         LARGE
     }
 
+    enum class SurfaceTier {
+        INACTIVE_ROW,
+        ACTIVE_ROW,
+        CHROME
+    }
+
+    object RowTierTokens {
+        data class TierProfile(
+            val baseAlpha: Float,
+            val accentAlpha: Float,
+            val sheenScale: Float,
+            val rimScale: Float,
+            val preferVivid: Boolean
+        )
+
+        private val INACTIVE_PROFILE = TierProfile(
+            baseAlpha = 0.24f,
+            accentAlpha = 0.14f,
+            sheenScale = 0.85f,
+            rimScale = 0.92f,
+            preferVivid = false
+        )
+        private val ACTIVE_PROFILE = TierProfile(
+            baseAlpha = 0.30f,
+            accentAlpha = 0.34f,
+            sheenScale = 1.45f,
+            rimScale = 1.48f,
+            preferVivid = true
+        )
+        private val CHROME_PROFILE = TierProfile(
+            baseAlpha = 0.42f,
+            accentAlpha = 0.18f,
+            sheenScale = 1.05f,
+            rimScale = 1.05f,
+            preferVivid = false
+        )
+
+        fun profileFor(tier: SurfaceTier): TierProfile {
+            return when (tier) {
+                SurfaceTier.INACTIVE_ROW -> INACTIVE_PROFILE
+                SurfaceTier.ACTIVE_ROW -> ACTIVE_PROFILE
+                SurfaceTier.CHROME -> CHROME_PROFILE
+            }
+        }
+    }
+
     data class AccessibilityFlags(
         val reduceTransparency: Boolean = false,
         val increaseContrast: Boolean = false,
@@ -379,9 +425,12 @@ class LiquidGlassDrawable(
 
     private var density: Float = (rimWidthPx / 1.2f).coerceAtLeast(1f)
     private var palette: CoverPalette = initialPalette
+    private var pureLiquidColor: Int = initialPalette.vividPrimary
     private var baseAlphaFraction: Float = 0.56f
     private var accentAlphaFraction: Float = 0.14f
     private var useAccentGlowAsTint: Boolean = false
+    private var sheenScale: Float = 1f
+    private var rimScale: Float = 1f
     private var drawableAlpha: Int = 255
     private var amoledProgress: Float = 0f
     private var specularIntensity: Float = 0f
@@ -484,6 +533,34 @@ class LiquidGlassDrawable(
     fun setPalette(newPalette: CoverPalette) {
         if (palette == newPalette) return
         palette = newPalette
+        pureLiquidColor = newPalette.vividPrimary
+        applyPaletteColors()
+        rebuildShaders(bounds)
+        invalidateSelf()
+    }
+
+    fun setPureLiquidColor(color: Int) {
+        val opaque = (0xFF shl 24) or (color and 0x00FFFFFF)
+        if (pureLiquidColor == opaque) return
+        pureLiquidColor = opaque
+        applyPaletteColors()
+        rebuildShaders(bounds)
+        invalidateSelf()
+    }
+
+    fun applyRowTier(tier: SurfaceTier) {
+        val profile = RowTierTokens.profileFor(tier)
+        if (abs(baseAlphaFraction - profile.baseAlpha) < 0.001f &&
+            abs(accentAlphaFraction - profile.accentAlpha) < 0.001f &&
+            useAccentGlowAsTint == profile.preferVivid &&
+            abs(sheenScale - profile.sheenScale) < 0.001f &&
+            abs(rimScale - profile.rimScale) < 0.001f
+        ) return
+        baseAlphaFraction = profile.baseAlpha
+        accentAlphaFraction = profile.accentAlpha
+        useAccentGlowAsTint = profile.preferVivid
+        sheenScale = profile.sheenScale
+        rimScale = profile.rimScale
         applyPaletteColors()
         rebuildShaders(bounds)
         invalidateSelf()
@@ -939,7 +1016,7 @@ class LiquidGlassDrawable(
             ((effectiveBackdrop and 0xFF) * baseDarken).roundToInt()
         }
 
-        val paletteTint = if (useAccentGlowAsTint) palette.accentGlow else palette.glassTint
+        val paletteTint = if (useAccentGlowAsTint) pureLiquidColor else blendRgb(palette.glassTint, pureLiquidColor, 0.45f)
         val tintSource = if (sampled != null) blendRgb(paletteTint, sampled, 0.35f) else paletteTint
         val tR = (tintSource ushr 16) and 0xFF
         val tG = (tintSource ushr 8) and 0xFF
@@ -966,7 +1043,7 @@ class LiquidGlassDrawable(
         val sheenTopAlpha = if (accessibilityFlags.increaseContrast || accessibilityFlags.reduceTransparency) {
             0
         } else {
-            (0x22 * mat).roundToInt().coerceIn(0, 255)
+            (0x22 * mat * sheenScale).roundToInt().coerceIn(0, 255)
         }
         val sheenTop = (sheenTopAlpha shl 24) or 0xFFFFFF
         sheenPaint.shader = LinearGradient(
@@ -986,9 +1063,9 @@ class LiquidGlassDrawable(
         } else {
             val contrastFactor = SpringAnimatorHelper.AmoledTransitionMath.computeRimContrastFactor(amoledProgress)
             val (ul, mid, lr) = BezelOpticsMath.computeRimLightAlphas(isLightPolarity, mat)
-            val ulByte = (ul * 255f * contrastFactor).roundToInt().coerceIn(0, 255)
-            val midByte = (mid * 255f).roundToInt().coerceIn(0, 255)
-            val lrByte = (lr * 255f * (1f + 0.35f * amoledProgress)).roundToInt().coerceIn(0, 255)
+            val ulByte = (ul * 255f * contrastFactor * rimScale).roundToInt().coerceIn(0, 255)
+            val midByte = (mid * 255f * rimScale).roundToInt().coerceIn(0, 255)
+            val lrByte = (lr * 255f * (1f + 0.35f * amoledProgress) * rimScale).roundToInt().coerceIn(0, 255)
             rimColors[0] = (ulByte shl 24) or 0xFFFFFF
             rimColors[1] = (midByte shl 24) or 0xFFFFFF
             rimColors[2] = (lrByte shl 24) or 0xFFFFFF
@@ -1038,8 +1115,8 @@ class LiquidGlassDrawable(
     }
 
     private fun resolveEffectiveAgslTintColor(): Int {
-        val sampled = sampledAmbientColor ?: return palette.accentGlow
-        return blendRgb(palette.accentGlow, sampled, 0.42f)
+        val sampled = sampledAmbientColor ?: return pureLiquidColor
+        return blendRgb(pureLiquidColor, sampled, 0.42f)
     }
 
     private fun blendRgb(c1: Int, c2: Int, ratio: Float): Int {

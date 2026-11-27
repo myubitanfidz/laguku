@@ -5,10 +5,14 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
 import android.graphics.Canvas
+import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
+import android.graphics.RadialGradient
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
@@ -39,6 +43,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.laguku.player.R
 import com.laguku.player.data.LibraryScanner
 import com.laguku.player.metadata.BinaryTagReader
+import com.laguku.player.metadata.SongDisplayFormatter
 import com.laguku.player.model.AlbumGroup
 import com.laguku.player.model.ArtistGroup
 import com.laguku.player.model.CoverPalette
@@ -108,7 +113,13 @@ class LibraryView(
     }
 
     private sealed class ListEntry {
-        data class TrackEntry(val track: Track, val queue: List<Track>, val indexInQueue: Int) : ListEntry()
+        data class TrackEntry(
+            val track: Track,
+            val queue: List<Track>,
+            val indexInQueue: Int,
+            val displayTitle: String,
+            val displayArtist: String
+        ) : ListEntry()
         data class FolderEntry(val node: FolderNode) : ListEntry()
         data class AlbumEntry(val group: AlbumGroup) : ListEntry()
         data class ArtistEntry(val group: ArtistGroup) : ListEntry()
@@ -117,6 +128,16 @@ class LibraryView(
 
     private val density = resources.displayMetrics.density
     private var palette: CoverPalette = CoverPaletteExtractor.defaultPalette()
+    private var dualColors = CoverPaletteExtractor.DualColorPathMath.extractChannels(palette)
+    private var activeTrackPath: String? = null
+    private var isAmoledMode: Boolean = false
+
+    private val matteBgPaint = Paint()
+    private val matteGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val matteGrainPaint = Paint().apply {
+        alpha = 12
+        shader = createProceduralGrainShader()
+    }
 
     private var allTracks: List<Track> = emptyList()
     private var folders: List<FolderNode> = emptyList()
@@ -193,8 +214,6 @@ class LibraryView(
     private val bottomScrubBar = InteractiveGlassScrubView(context, 24f)
     private val searchCapsuleBtn = ImageButton(context)
     private val searchCapsuleGlass = LiquidGlassDrawable(context, 28f)
-    private val topDissolutionEdge = View(context)
-    private val bottomDissolutionEdge = View(context)
     private val tabViews = ArrayList<TabItemView>(5)
     private var isNavBarCompact: Boolean = false
 
@@ -224,6 +243,7 @@ class LibraryView(
     private val miniSwipeMaxOffsetPx: Float = NowPlayingView.HorizontalSwipeCommitController.MAX_SWIPE_OFFSET_DP * density
 
     init {
+        setWillNotDraw(false)
         buildUi()
         applyPalette(palette)
         selectTab(Tab.SONGS)
@@ -260,7 +280,75 @@ class LibraryView(
 
     fun setPalette(newPalette: CoverPalette) {
         palette = newPalette
+        dualColors = CoverPaletteExtractor.DualColorPathMath.extractChannels(newPalette)
         applyPalette(newPalette)
+        rebuildMatteShaders(width, height)
+        invalidate()
+    }
+
+    fun setActiveTrack(track: Track?) {
+        val nextPath = track?.path
+        if (activeTrackPath == nextPath) return
+        activeTrackPath = nextPath
+        listAdapter.updateActiveTrack(nextPath)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        rebuildMatteShaders(w, h)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        if (isAmoledMode) {
+            canvas.drawColor(0xFF000000.toInt())
+            return
+        }
+        canvas.drawRect(0f, 0f, w, h, matteBgPaint)
+        canvas.drawRect(0f, 0f, w, h, matteGlowPaint)
+        canvas.drawRect(0f, 0f, w, h, matteGrainPaint)
+    }
+
+    private fun rebuildMatteShaders(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        val wf = w.toFloat()
+        val hf = h.toFloat()
+        matteBgPaint.shader = LinearGradient(
+            0f,
+            0f,
+            0f,
+            hf,
+            dualColors.matteTop,
+            dualColors.matteBottom,
+            Shader.TileMode.CLAMP
+        )
+        val glowCenter = (0x88 shl 24) or (dualColors.matteAmbientGlow and 0x00FFFFFF)
+        val glowMid = (0x33 shl 24) or (dualColors.matteAmbientGlow and 0x00FFFFFF)
+        val glowEdge = dualColors.matteAmbientGlow and 0x00FFFFFF
+        matteGlowPaint.shader = RadialGradient(
+            wf * 0.35f,
+            hf * 0.22f,
+            maxOf(wf, hf) * 0.85f,
+            intArrayOf(glowCenter, glowMid, glowEdge),
+            floatArrayOf(0f, 0.52f, 1f),
+            Shader.TileMode.CLAMP
+        )
+    }
+
+    private fun createProceduralGrainShader(): BitmapShader {
+        val dim = 64
+        val bmp = Bitmap.createBitmap(dim, dim, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(dim * dim)
+        var state = 0x5A17C3L
+        for (i in pixels.indices) {
+            state = state * 6364136223846793005L + 1442695040888963407L
+            val luma = ((state ushr 56) and 0xFFL).toInt()
+            pixels[i] = (0xFF shl 24) or (luma shl 16) or (luma shl 8) or luma
+        }
+        bmp.setPixels(pixels, 0, dim, 0, 0, dim, dim)
+        return BitmapShader(bmp, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
     }
 
     fun setGlassTransparency(level: Float) {
@@ -275,6 +363,7 @@ class LibraryView(
         (createPlaylistBtn.background as? LiquidGlassDrawable)?.setContinuousTransparency(level)
         miniPlayerGlass.setContinuousTransparency(level)
         bottomScrubBar.setGlassTransparency(level)
+        listAdapter.setGlassTransparency(level)
     }
 
     fun setAccessibilityFlags(flags: LiquidGlassDrawable.AccessibilityFlags) {
@@ -289,6 +378,7 @@ class LibraryView(
         (createPlaylistBtn.background as? LiquidGlassDrawable)?.setAccessibilityFlags(flags)
         miniPlayerGlass.setAccessibilityFlags(flags)
         bottomScrubBar.setAccessibilityFlags(flags)
+        listAdapter.setAccessibilityFlags(flags)
     }
 
     fun setLibraryData(
@@ -309,9 +399,9 @@ class LibraryView(
     }
 
     fun setAmoledMode(enabled: Boolean) {
-        setBackgroundColor(if (enabled) 0xFF000000.toInt() else 0x00000000)
-        val groundColor = if (enabled) 0xFF000000.toInt() else LiquidGlassDrawable.LayerTokens.DARK_BASE_GROUND
-        (listContainer.background as? GradientDrawable)?.setColor(groundColor)
+        if (isAmoledMode == enabled) return
+        isAmoledMode = enabled
+        invalidate()
     }
 
     fun handleBackStep(): Boolean {
@@ -355,8 +445,15 @@ class LibraryView(
         if (miniPlayerPill.visibility != View.VISIBLE) {
             SpringAnimatorHelper.springReveal(miniPlayerPill, fromTranslationY = dp(12).toFloat(), fromScale = 0.96f)
         }
-        miniTitleView.text = track.title.ifBlank { context.getString(R.string.unknown_title) }
-        miniArtistView.text = track.artist.ifBlank { context.getString(R.string.unknown_artist) }
+        miniTitleView.text = SongDisplayFormatter.formatTitle(
+            track.title,
+            track.artist,
+            context.getString(R.string.unknown_title)
+        )
+        miniArtistView.text = SongDisplayFormatter.formatArtist(
+            track.artist,
+            context.getString(R.string.unknown_artist)
+        )
         miniPlayPauseBtn.setImageResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play)
         if (artwork != null && !artwork.isRecycled) {
             miniCoverImage.setImageBitmap(artwork)
@@ -408,15 +505,17 @@ class LibraryView(
             layoutManager = LinearLayoutManager(context)
             adapter = listAdapter
             itemAnimator = null
+            background = null
             clipToPadding = false
-            setPadding(0, dp(4), 0, dp(8))
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(28))
+            setPadding(0, dp(4), 0, dp(12))
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                     val nextCompact = NavBarScrollMath.resolveCompactState(isNavBarCompact, dy)
                     if (nextCompact != isNavBarCompact) {
                         setNavBarCompact(nextCompact)
                     }
-                    updateListScrollDissolution()
                     sampleBottomTabBackdrop()
                 }
             })
@@ -450,29 +549,12 @@ class LibraryView(
         buildPermissionCard()
 
         listContainer.apply {
-            background = GradientDrawable().apply {
-                setColor(LiquidGlassDrawable.LayerTokens.DARK_BASE_GROUND)
-                cornerRadius = 18f * density
-            }
-            clipToOutline = true
-        }
-        topDissolutionEdge.apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0xE0131316.toInt(), 0x00131316)
-            )
-            alpha = 0f
-        }
-        bottomDissolutionEdge.apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.BOTTOM_TOP,
-                intArrayOf(0xE0131316.toInt(), 0x00131316)
-            )
-            alpha = 0f
+            background = null
+            clipChildren = false
+            clipToPadding = false
+            clipToOutline = false
         }
         listContainer.addView(recyclerView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        listContainer.addView(topDissolutionEdge, LayoutParams(LayoutParams.MATCH_PARENT, dp(24), Gravity.TOP))
-        listContainer.addView(bottomDissolutionEdge, LayoutParams(LayoutParams.MATCH_PARENT, dp(24), Gravity.BOTTOM))
         listContainer.addView(emptyStateView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         listContainer.addView(permissionCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         mainColumn.addView(listContainer, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
@@ -983,16 +1065,6 @@ class LibraryView(
         rebuildDisplayedEntries()
     }
 
-    private fun updateListScrollDissolution() {
-        val topAlpha = SpringAnimatorHelper.ScrollEdgeMath.computeDissolutionProgress(
-            recyclerView.computeVerticalScrollOffset(),
-            dp(36).toFloat()
-        )
-        val bottomAlpha = if (recyclerView.canScrollVertically(1)) 1f else 0f
-        topDissolutionEdge.alpha = topAlpha
-        bottomDissolutionEdge.alpha = bottomAlpha
-    }
-
     private fun toggleSearchBar() {
         val visible = searchBox.visibility == View.VISIBLE
         if (visible) {
@@ -1097,14 +1169,32 @@ class LibraryView(
             SpringAnimatorHelper.springDismiss(playlistActionsRow, toTranslationY = dp(8).toFloat(), toScale = 0.97f)
         }
 
+        val unknownTitle = context.getString(R.string.unknown_title)
+        val unknownArtist = context.getString(R.string.unknown_artist)
         val entries: List<ListEntry> = if (drillTracks != null) {
             val filtered = if (q.isEmpty()) drillTracks else drillTracks.filter { matchesQuery(it, q) }
-            filtered.mapIndexed { idx, track -> ListEntry.TrackEntry(track, filtered, idx) }
+            filtered.mapIndexed { idx, track ->
+                ListEntry.TrackEntry(
+                    track = track,
+                    queue = filtered,
+                    indexInQueue = idx,
+                    displayTitle = SongDisplayFormatter.formatTitle(track.title, track.artist, unknownTitle),
+                    displayArtist = SongDisplayFormatter.formatArtist(track.artist, unknownArtist)
+                )
+            }
         } else {
             when (activeTab) {
                 Tab.SONGS -> {
                     val filtered = if (q.isEmpty()) allTracks else allTracks.filter { matchesQuery(it, q) }
-                    filtered.mapIndexed { idx, track -> ListEntry.TrackEntry(track, filtered, idx) }
+                    filtered.mapIndexed { idx, track ->
+                        ListEntry.TrackEntry(
+                            track = track,
+                            queue = filtered,
+                            indexInQueue = idx,
+                            displayTitle = SongDisplayFormatter.formatTitle(track.title, track.artist, unknownTitle),
+                            displayArtist = SongDisplayFormatter.formatArtist(track.artist, unknownArtist)
+                        )
+                    }
                 }
                 Tab.FOLDERS -> {
                     val filtered = if (q.isEmpty()) folders else folders.filter {
@@ -1133,7 +1223,7 @@ class LibraryView(
             }
         }
 
-        listAdapter.submitEntries(entries, palette)
+        listAdapter.submitEntries(entries, palette, activeTrackPath, dualColors.pureLiquidTint)
         if (pendingStaggerEntrance && entries.isNotEmpty()) {
             pendingStaggerEntrance = false
             scheduleVisibleRowsStagger()
@@ -1307,13 +1397,14 @@ class LibraryView(
         (exportBtn.background as? LiquidGlassDrawable)?.setPalette(newPalette)
         (createPlaylistBtn.background as? LiquidGlassDrawable)?.setPalette(newPalette)
         miniPlayerGlass.setPalette(newPalette)
-        miniPlayerGlass.setTintProfile(baseFraction = 0.65f, accentFraction = 0.18f)
+        miniPlayerGlass.setPureLiquidColor(dualColors.pureLiquidTint)
+        miniPlayerGlass.setTintProfile(baseFraction = 0.48f, accentFraction = 0.24f, preferAccentGlow = true)
         miniProgressBar.setAccentColor(newPalette.accentGlow)
         bottomScrubBar.setPalette(newPalette)
         for (item in tabViews) {
             item.setSelectedState(item.tab == activeTab, newPalette)
         }
-        listAdapter.updatePalette(newPalette)
+        listAdapter.updatePalette(newPalette, dualColors.pureLiquidTint)
     }
 
     private fun dp(value: Int): Int = (value * density).toInt()
@@ -1413,12 +1504,24 @@ class LibraryView(
 
         private var entries: List<ListEntry> = emptyList()
         private var palette: CoverPalette = CoverPaletteExtractor.defaultPalette()
+        private var pureLiquidColor: Int = palette.vividPrimary
+        private var activeTrackPath: String? = null
+        private var transparencyLevel: Float = 0.5f
+        private var accessibilityFlags: LiquidGlassDrawable.AccessibilityFlags =
+            LiquidGlassDrawable.AccessibilityFlags()
         private var accentTintList: ColorStateList = ColorStateList.valueOf(palette.accentGlow)
 
         fun getEntryOrNull(position: Int): ListEntry? = entries.getOrNull(position)
 
-        fun submitEntries(newEntries: List<ListEntry>, currentPalette: CoverPalette) {
+        fun submitEntries(
+            newEntries: List<ListEntry>,
+            currentPalette: CoverPalette,
+            activePath: String?,
+            pureTint: Int
+        ) {
             entries = newEntries
+            activeTrackPath = activePath
+            pureLiquidColor = pureTint
             if (palette != currentPalette) {
                 palette = currentPalette
                 accentTintList = ColorStateList.valueOf(currentPalette.accentGlow)
@@ -1426,11 +1529,28 @@ class LibraryView(
             notifyDataSetChanged()
         }
 
-        fun updatePalette(newPalette: CoverPalette) {
+        fun updatePalette(newPalette: CoverPalette, pureTint: Int) {
+            pureLiquidColor = pureTint
             if (palette != newPalette) {
                 palette = newPalette
                 accentTintList = ColorStateList.valueOf(newPalette.accentGlow)
             }
+            notifyDataSetChanged()
+        }
+
+        fun updateActiveTrack(path: String?) {
+            if (activeTrackPath == path) return
+            activeTrackPath = path
+            notifyDataSetChanged()
+        }
+
+        fun setGlassTransparency(level: Float) {
+            transparencyLevel = level
+            notifyDataSetChanged()
+        }
+
+        fun setAccessibilityFlags(flags: LiquidGlassDrawable.AccessibilityFlags) {
+            accessibilityFlags = flags
             notifyDataSetChanged()
         }
 
@@ -1440,22 +1560,26 @@ class LibraryView(
             val ctx = parent.context
             val density = ctx.resources.displayMetrics.density
             val dp = { v: Int -> (v * density).toInt() }
+            val cornerPx = 18f * density
 
-            val cardBg = GradientDrawable().apply {
-                setColor(LiquidGlassDrawable.LayerTokens.contentCardColor(isDarkMode = true))
-                cornerRadius = 14f * density
-            }
+            val rowGlass = LiquidGlassDrawable(ctx, cornerRadiusDp = 18f, initialPalette = palette, rimWidthDp = 0.95f)
             val rowWrapper = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    bottomMargin = dp(6)
+                    bottomMargin = dp(9)
                 }
-                background = cardBg
-                elevation = 2f * density
-                LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.WIDE)
+                background = rowGlass
+                elevation = 0f
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
+                    }
+                }
+                clipToOutline = true
+                LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.WIDE, rowGlass)
             }
 
             val row = LinearLayout(ctx).apply {
@@ -1488,7 +1612,7 @@ class LibraryView(
                 ellipsize = TextUtils.TruncateAt.END
             }
             val secondary = TextView(ctx).apply {
-                setTextColor(0xA3FFFFFF.toInt())
+                setTextColor(0xB3FFFFFF.toInt())
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
@@ -1497,7 +1621,7 @@ class LibraryView(
             textCol.addView(secondary)
 
             val trailing = TextView(ctx).apply {
-                setTextColor(0x88FFFFFF.toInt())
+                setTextColor(0x99FFFFFF.toInt())
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 fontFeatureSettings = "tnum"
                 gravity = Gravity.END
@@ -1508,22 +1632,13 @@ class LibraryView(
             row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             row.addView(trailing, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
 
-            val hairlineHeight = (0.5f * density).toInt().coerceAtLeast(1)
-            val hairline = View(ctx).apply {
-                setBackgroundColor(LiquidGlassDrawable.LayerTokens.hairlineColor(isDarkMode = true))
-            }
-
             rowWrapper.addView(row, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-            rowWrapper.addView(hairline, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, hairlineHeight).apply {
-                marginStart = dp(64)
-                marginEnd = dp(14)
-            })
 
             val folderBadgeBg = GradientDrawable().apply {
-                setColor(LiquidGlassDrawable.LayerTokens.nestedCardColor(isDarkMode = true))
+                setColor(0x28FFFFFF)
                 cornerRadius = 10f * density
             }
-            val holder = EntryViewHolder(rowWrapper, iconBadge, primary, secondary, trailing, folderBadgeBg)
+            val holder = EntryViewHolder(rowWrapper, rowGlass, iconBadge, primary, secondary, trailing, folderBadgeBg)
             rowWrapper.setOnClickListener {
                 val pos = holder.bindingAdapterPosition
                 if (pos in entries.indices) {
@@ -1542,7 +1657,20 @@ class LibraryView(
 
         override fun onBindViewHolder(holder: EntryViewHolder, position: Int) {
             val badgePad = (9f * holder.itemView.resources.displayMetrics.density).toInt()
-            when (val entry = entries[position]) {
+            val entry = entries[position]
+            val isActive = entry is ListEntry.TrackEntry &&
+                !activeTrackPath.isNullOrBlank() &&
+                entry.track.path == activeTrackPath
+            holder.rowGlass.setPalette(palette)
+            holder.rowGlass.setPureLiquidColor(pureLiquidColor)
+            holder.rowGlass.setContinuousTransparency(transparencyLevel)
+            holder.rowGlass.setAccessibilityFlags(accessibilityFlags)
+            holder.rowGlass.applyRowTier(
+                if (isActive) LiquidGlassDrawable.SurfaceTier.ACTIVE_ROW
+                else LiquidGlassDrawable.SurfaceTier.INACTIVE_ROW
+            )
+
+            when (entry) {
                 is ListEntry.TrackEntry -> {
                     val t = entry.track
                     if (holder.iconBadge.background != null) holder.iconBadge.background = null
@@ -1550,8 +1678,9 @@ class LibraryView(
                     holder.iconBadge.setPadding(0, 0, 0, 0)
                     holder.iconBadge.imageTintList = null
                     TrackThumbnailLoader.bind(holder.iconBadge, t, onThumbDecoded)
-                    holder.primary.text = t.title
-                    holder.secondary.text = t.artist
+                    holder.primary.text = entry.displayTitle
+                    holder.primary.setTextColor(if (isActive) palette.accentGlow else 0xFFFFFFFF.toInt())
+                    holder.secondary.text = entry.displayArtist
                     holder.bindDuration(t.durationMs)
                 }
                 is ListEntry.FolderEntry -> {
@@ -1564,6 +1693,7 @@ class LibraryView(
                     holder.iconBadge.setImageResource(R.drawable.ic_folder)
                     holder.iconBadge.imageTintList = accentTintList
                     holder.primary.text = entry.node.name
+                    holder.primary.setTextColor(0xFFFFFFFF.toInt())
                     holder.secondary.text = entry.node.path
                     holder.bindCount(entry.node.tracks.size)
                 }
@@ -1580,6 +1710,7 @@ class LibraryView(
                         holder.iconBadge.setImageResource(R.drawable.ic_default_album_cover)
                     }
                     holder.primary.text = entry.group.name
+                    holder.primary.setTextColor(0xFFFFFFFF.toInt())
                     holder.secondary.text = entry.group.artist
                     holder.bindCount(entry.group.tracks.size)
                 }
@@ -1591,6 +1722,7 @@ class LibraryView(
                     holder.iconBadge.setImageResource(R.drawable.ic_default_album_cover)
                     holder.iconBadge.imageTintList = null
                     holder.primary.text = entry.group.name
+                    holder.primary.setTextColor(0xFFFFFFFF.toInt())
                     holder.secondary.text = ""
                     holder.bindCount(entry.group.tracks.size)
                 }
@@ -1604,6 +1736,7 @@ class LibraryView(
                     holder.iconBadge.setImageResource(R.drawable.ic_playlist)
                     holder.iconBadge.imageTintList = accentTintList
                     holder.primary.text = entry.playlist.name
+                    holder.primary.setTextColor(0xFFFFFFFF.toInt())
                     holder.secondary.text = entry.playlist.filePath
                     holder.bindCount(entry.playlist.tracks.size)
                 }
@@ -1612,6 +1745,7 @@ class LibraryView(
 
         class EntryViewHolder(
             itemView: View,
+            val rowGlass: LiquidGlassDrawable,
             val iconBadge: ImageView,
             val primary: TextView,
             val secondary: TextView,

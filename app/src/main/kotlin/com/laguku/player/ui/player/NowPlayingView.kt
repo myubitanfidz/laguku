@@ -44,6 +44,7 @@ import com.laguku.player.R
 import com.laguku.player.audio.AudioEngine
 import com.laguku.player.data.PlaybackStateStore
 import com.laguku.player.lyrics.LrcParser
+import com.laguku.player.metadata.SongDisplayFormatter
 import com.laguku.player.model.AudioQualityInfo
 import com.laguku.player.model.CoverPalette
 import com.laguku.player.model.LosslessAuditStatus
@@ -1378,8 +1379,15 @@ class NowPlayingView(
 
         plainLyricsFallback = null
         setLyricFetchStatus(null, isLoading = false)
-        val titleStr = track.title.ifBlank { context.getString(R.string.unknown_title) }
-        val artistStr = track.artist.ifBlank { context.getString(R.string.unknown_artist) }
+        val titleStr = SongDisplayFormatter.formatTitle(
+            track.title,
+            track.artist,
+            context.getString(R.string.unknown_title)
+        )
+        val artistStr = SongDisplayFormatter.formatArtist(
+            track.artist,
+            context.getString(R.string.unknown_artist)
+        )
         albumTitleView.text = track.album.ifBlank { context.getString(R.string.unknown_album) }
         trackTitleView.text = titleStr
         trackArtistView.text = artistStr
@@ -3685,9 +3693,9 @@ class NowPlayingView(
         override fun onBindViewHolder(holder: VH, position: Int) {
             val track = items[position]
             val isCurrent = position == activeIndex
-            holder.title.text = track.title
+            holder.title.text = SongDisplayFormatter.formatTitle(track.title, track.artist)
             holder.title.setTextColor(if (isCurrent) palette.accentGlow else 0xFFFFFFFF.toInt())
-            holder.artist.text = track.artist
+            holder.artist.text = SongDisplayFormatter.formatArtist(track.artist)
         }
 
         class VH(

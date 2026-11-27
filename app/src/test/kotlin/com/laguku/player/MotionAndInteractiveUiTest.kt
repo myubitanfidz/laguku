@@ -1,6 +1,8 @@
 package com.laguku.player
 
 import com.laguku.player.data.PlaybackStateStore
+import com.laguku.player.metadata.SongDisplayFormatter
+import com.laguku.player.ui.glass.CoverPaletteExtractor
 import com.laguku.player.ui.glass.InteractiveGlassScrubView
 import com.laguku.player.ui.glass.LiquidGlassDrawable
 import com.laguku.player.ui.library.LibraryView
@@ -815,5 +817,75 @@ class MotionAndInteractiveUiTest {
         assertFalse(controller.thresholdCrossedThisMove)
         assertEquals(0, controller.onRelease(x = 260f, isCancel = false, swipeThresholdPx = thresholdPx))
         assertEquals(0f, controller.translationX, 0.0001f)
+    }
+
+    @Test
+    fun songDisplayFormatter_cleansTrackNumbersDuplicatedArtistsAndVideoNoise() {
+        assertEquals(
+            "You(=I)",
+            SongDisplayFormatter.formatTitle("03.You(=I)- Bolbbalgan4", "Bolbbalgan4")
+        )
+        assertEquals(
+            "past life",
+            SongDisplayFormatter.formatTitle("Ariana Grande - past life (lyric visualizer)", "Ariana Grande")
+        )
+        assertEquals(
+            "Super Shy",
+            SongDisplayFormatter.formatTitle("01. Super Shy (Official Video)", "NewJeans")
+        )
+        assertEquals(
+            "Hype Boy",
+            SongDisplayFormatter.formatTitle("03 - Hype Boy (Official Audio)", "NewJeans")
+        )
+        assertEquals(
+            "Ditto",
+            SongDisplayFormatter.formatTitle("12_Ditto (Lyric Video)", "NewJeans")
+        )
+        assertEquals(
+            "Dernière Danse",
+            SongDisplayFormatter.formatTitle("Indila - Dernière Danse (Paroles/Lyrics)", "Indila")
+        )
+        assertEquals("1989", SongDisplayFormatter.formatTitle("1989", "Taylor Swift"))
+        assertEquals("2002", SongDisplayFormatter.formatTitle("2002", "Anne-Marie"))
+        assertEquals("Bolbbalgan4", SongDisplayFormatter.formatArtist("Bolbbalgan4 - Topic"))
+    }
+
+    @Test
+    fun dualColorPath_separatesMatteGroundFromVividLiquidGlassAndRowTiers() {
+        val vividPixels = IntArray(64) { 0xFFE53935.toInt() }
+        val palette = CoverPaletteExtractor.extractFromPixels(vividPixels)
+        val channels = CoverPaletteExtractor.DualColorPathMath.extractChannels(palette)
+
+        val matteSat = CoverPaletteExtractor.DualColorPathMath.colorSaturation(channels.matteTop)
+        val matteVal = CoverPaletteExtractor.DualColorPathMath.colorValue(channels.matteTop)
+        val liquidSat = CoverPaletteExtractor.DualColorPathMath.colorSaturation(channels.pureLiquidTint)
+        val liquidVal = CoverPaletteExtractor.DualColorPathMath.colorValue(channels.pureLiquidTint)
+
+        assertTrue("Matte ground must stay calm/desaturated, got sat=$matteSat", matteSat <= 0.28f)
+        assertTrue("Matte ground must stay dark, got val=$matteVal", matteVal <= 0.16f)
+        assertTrue("Pure liquid path must preserve vivid color: $liquidSat > $matteSat", liquidSat > matteSat)
+        assertTrue("Pure liquid path must preserve brightness: $liquidVal > $matteVal", liquidVal > matteVal)
+
+        val inactive = LiquidGlassDrawable.RowTierTokens.profileFor(LiquidGlassDrawable.SurfaceTier.INACTIVE_ROW)
+        val active = LiquidGlassDrawable.RowTierTokens.profileFor(LiquidGlassDrawable.SurfaceTier.ACTIVE_ROW)
+        assertTrue(active.accentAlpha > inactive.accentAlpha)
+        assertTrue(active.sheenScale > inactive.sheenScale)
+        assertTrue(active.rimScale > inactive.rimScale)
+        assertTrue(active.preferVivid)
+        assertFalse(inactive.preferVivid)
+        assertFalse(LiquidGlassDrawable.BezelOpticsMath.CENTER_WARP_ENABLED)
+    }
+
+    @Test
+    fun libraryRows_haveNoDarkBoxContainerAndUse3TierGlassCardsWith9DpGap() {
+        val lvSource = File("src/main/kotlin/com/laguku/player/ui/library/LibraryView.kt").readText()
+        assertFalse(lvSource.contains("topDissolutionEdge"))
+        assertFalse(lvSource.contains("bottomDissolutionEdge"))
+        assertTrue(lvSource.contains("listContainer.apply {\n            background = null") || lvSource.contains("listContainer.apply {\r\n            background = null"))
+        assertTrue(lvSource.contains("bottomMargin = dp(9)"))
+        assertTrue(lvSource.contains("background = rowGlass"))
+        assertTrue(lvSource.contains("isVerticalFadingEdgeEnabled = true"))
+        val adapterSource = lvSource.substringAfter("private class LibraryAdapter")
+        assertFalse(adapterSource.contains("contentCardColor"))
     }
 }
