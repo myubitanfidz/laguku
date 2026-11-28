@@ -919,12 +919,13 @@ class MotionAndInteractiveUiTest {
     }
 
     @Test
-    fun libraryRows_haveNoDarkBoxContainerAndUse3TierGlassCardsWith9DpGap() {
+    fun libraryRows_haveNoDarkBoxContainerAndRestore073f749BaselineRowGeometryWith3TierGlass() {
         val lvSource = File("src/main/kotlin/com/laguku/player/ui/library/LibraryView.kt").readText()
         assertFalse(lvSource.contains("topDissolutionEdge"))
         assertFalse(lvSource.contains("bottomDissolutionEdge"))
         assertTrue(lvSource.contains("listContainer.apply {\n            background = null") || lvSource.contains("listContainer.apply {\r\n            background = null"))
-        assertTrue(lvSource.contains("bottomMargin = dp(9)"))
+        assertTrue(lvSource.contains("bottomMargin = dp(LibraryLayoutSpec.ROW_SPACING_DP.toInt())"))
+        assertTrue(lvSource.contains("cornerRadiusDp = LibraryLayoutSpec.ROW_CORNER_RADIUS_DP"))
         assertTrue(lvSource.contains("background = rowGlass"))
         assertTrue(lvSource.contains("isVerticalFadingEdgeEnabled = true"))
         val adapterSource = lvSource.substringAfter("private class LibraryAdapter")
@@ -932,11 +933,27 @@ class MotionAndInteractiveUiTest {
     }
 
     @Test
-    fun libraryLayout_relocatesHeaderControlsRemovesShuffleAllAndRaisesNavbar() {
+    fun libraryLayout_restoresBaselineDimensionsPreservesHeaderAndRaisedNavbar() {
         assertFalse(LibraryView.LibraryLayoutSpec.HAS_SHUFFLE_ALL_BUTTON)
-        assertEquals(9f, LibraryView.LibraryLayoutSpec.ROW_SPACING_DP, 0.0001f)
-        assertEquals(18f, LibraryView.LibraryLayoutSpec.ROW_CORNER_RADIUS_DP, 0.0001f)
-        assertEquals(40f, LibraryView.LibraryLayoutSpec.HEADER_BUTTON_HEIGHT_DP, 0.0001f)
+        // Exact 073f749~1 row geometry restored
+        assertEquals(6f, LibraryView.LibraryLayoutSpec.ROW_SPACING_DP, 0.0001f)
+        assertEquals(14f, LibraryView.LibraryLayoutSpec.ROW_CORNER_RADIUS_DP, 0.0001f)
+        assertEquals(56f, LibraryView.LibraryLayoutSpec.ROW_MIN_HEIGHT_DP, 0.0001f)
+        assertEquals(40f, LibraryView.LibraryLayoutSpec.ROW_THUMB_SIZE_DP, 0.0001f)
+        assertEquals(10f, LibraryView.LibraryLayoutSpec.ROW_THUMB_RADIUS_DP, 0.0001f)
+        assertEquals(12f, LibraryView.LibraryLayoutSpec.ROW_PADDING_START_DP, 0.0001f)
+        assertEquals(10f, LibraryView.LibraryLayoutSpec.ROW_PADDING_TOP_DP, 0.0001f)
+        assertEquals(14f, LibraryView.LibraryLayoutSpec.ROW_PADDING_END_DP, 0.0001f)
+        assertEquals(10f, LibraryView.LibraryLayoutSpec.ROW_PADDING_BOTTOM_DP, 0.0001f)
+        assertEquals(14.5f, LibraryView.LibraryLayoutSpec.ROW_TITLE_SP, 0.0001f)
+        assertEquals(12f, LibraryView.LibraryLayoutSpec.ROW_ARTIST_SP, 0.0001f)
+        assertEquals(12f, LibraryView.LibraryLayoutSpec.ROW_DURATION_SP, 0.0001f)
+
+        // Exact 073f749~1 vertical list start offset (topPx + 52dp) & header title start (topPx + 10dp)
+        assertEquals(10f, LibraryView.LibraryLayoutSpec.computeHeaderTitleTopOffsetDp(), 0.0001f)
+        assertEquals(52f, LibraryView.LibraryLayoutSpec.computeFirstRowStartOffsetDp(), 0.0001f)
+        assertEquals(4f, LibraryView.LibraryLayoutSpec.LIST_TOP_PADDING_DP, 0.0001f)
+        assertTrue(LibraryView.LibraryLayoutSpec.HEADER_BUTTON_HEIGHT_DP >= 44f)
         assertEquals(8f, LibraryView.LibraryLayoutSpec.HEADER_BUTTON_GAP_DP, 0.0001f)
         assertTrue(LibraryView.LibraryLayoutSpec.NAVBAR_BOTTOM_OFFSET_DP in 28f..36f)
         assertTrue(LibraryView.LibraryLayoutSpec.MINI_PLAYER_TO_NAV_GAP_DP in 10f..12f)

@@ -97,14 +97,42 @@ class LibraryView(
     enum class Tab { SONGS, FOLDERS, ALBUMS, ARTISTS, PLAYLISTS }
 
     object LibraryLayoutSpec {
-        const val ROW_SPACING_DP = 9f
-        const val ROW_CORNER_RADIUS_DP = 18f
-        const val HEADER_BUTTON_HEIGHT_DP = 40f
+        const val CONTENT_TOP_PADDING_DP = 4f
+        const val HEADER_TITLE_HEIGHT_DP = 32f
+        const val HEADER_BOTTOM_PADDING_DP = 0f
+        const val LIST_TOP_PADDING_DP = 4f
+        const val LIST_BOTTOM_CLEARANCE_DP = 196f
+
+        const val ROW_SPACING_DP = 6f
+        const val ROW_CORNER_RADIUS_DP = 14f
+        const val ROW_MIN_HEIGHT_DP = 56f
+        const val ROW_PADDING_START_DP = 12f
+        const val ROW_PADDING_TOP_DP = 10f
+        const val ROW_PADDING_END_DP = 14f
+        const val ROW_PADDING_BOTTOM_DP = 10f
+        const val ROW_THUMB_SIZE_DP = 40f
+        const val ROW_THUMB_RADIUS_DP = 10f
+        const val ROW_TEXT_PADDING_START_DP = 12f
+        const val ROW_TEXT_PADDING_END_DP = 8f
+        const val ROW_TITLE_SP = 14.5f
+        const val ROW_ARTIST_SP = 12f
+        const val ROW_DURATION_SP = 12f
+
+        const val HEADER_BUTTON_HEIGHT_DP = 44f
         const val HEADER_BUTTON_GAP_DP = 8f
         const val NAVBAR_BOTTOM_OFFSET_DP = 32f
         const val MINI_PLAYER_TO_NAV_GAP_DP = 11f
         const val GLASS_RIM_WIDTH_DP = 0.95f
         const val HAS_SHUFFLE_ALL_BUTTON = false
+
+        fun computeHeaderTitleTopOffsetDp(): Float =
+            CONTENT_TOP_PADDING_DP + (HEADER_BUTTON_HEIGHT_DP - HEADER_TITLE_HEIGHT_DP) * 0.5f
+
+        fun computeFirstRowStartOffsetDp(): Float =
+            CONTENT_TOP_PADDING_DP +
+                maxOf(HEADER_TITLE_HEIGHT_DP + 6f, HEADER_BUTTON_HEIGHT_DP) +
+                HEADER_BOTTOM_PADDING_DP +
+                LIST_TOP_PADDING_DP
     }
 
     object NavBarScrollMath {
@@ -170,9 +198,9 @@ class LibraryView(
     private val collectionBtn = LinearLayout(context)
     private val collectionIcon = ImageView(context)
     private val collectionLabel = TextView(context)
-    private val collectionGlass = LiquidGlassDrawable(context, 20f, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
+    private val collectionGlass = LiquidGlassDrawable(context, 22f, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
     private val utilitiesBtn = ImageButton(context)
-    private val utilitiesGlass = LiquidGlassDrawable(context, 20f, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
+    private val utilitiesGlass = LiquidGlassDrawable(context, 22f, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
 
     // Content list (full height, flowing behind bottom overlay)
     private val listContainer = FrameLayout(context)
@@ -246,6 +274,7 @@ class LibraryView(
     private val miniSwipeController = NowPlayingView.HorizontalSwipeCommitController()
     private val miniSwipeThresholdPx: Float = PageMotionSpec.SWIPE_COMMIT_THRESHOLD_DP * density
     private val miniSwipeMaxOffsetPx: Float = NowPlayingView.HorizontalSwipeCommitController.MAX_SWIPE_OFFSET_DP * density
+    private var miniSwipePointerId: Int = MotionEvent.INVALID_POINTER_ID
 
     init {
         setWillNotDraw(false)
@@ -259,6 +288,7 @@ class LibraryView(
     fun setHostActive(active: Boolean) {
         hostActive = active
         if (!active) {
+            miniSwipePointerId = MotionEvent.INVALID_POINTER_ID
             bottomScrubBar.cancelActiveInteractions()
             SpringAnimatorHelper.cancelSpring(bottomScrubBar, CHANNEL_NAV_COMPACT)
             SpringAnimatorHelper.cancelSpring(miniPlayerPill, CHANNEL_MINI_SWIPE)
@@ -268,6 +298,7 @@ class LibraryView(
     }
 
     override fun onDetachedFromWindow() {
+        miniSwipePointerId = MotionEvent.INVALID_POINTER_ID
         bottomScrubBar.cancelActiveInteractions()
         SpringAnimatorHelper.cancelSpring(bottomScrubBar, CHANNEL_NAV_COMPACT)
         cancelVisibleRowsStagger()
@@ -275,14 +306,24 @@ class LibraryView(
     }
 
     fun applySystemInsets(topPx: Int, bottomPx: Int) {
-        contentColumn.setPadding(dp(16), topPx + dp(10), dp(16), 0)
+        contentColumn.setPadding(
+            dp(16),
+            topPx + dp(LibraryLayoutSpec.CONTENT_TOP_PADDING_DP.toInt()),
+            dp(16),
+            0
+        )
         bottomOverlay.setPadding(
             dp(16),
             0,
             dp(16),
             bottomPx + (LibraryLayoutSpec.NAVBAR_BOTTOM_OFFSET_DP * density).toInt()
         )
-        recyclerView.setPadding(0, dp(4), 0, bottomPx + dp(196))
+        recyclerView.setPadding(
+            0,
+            dp(LibraryLayoutSpec.LIST_TOP_PADDING_DP.toInt()),
+            0,
+            bottomPx + dp(LibraryLayoutSpec.LIST_BOTTOM_CLEARANCE_DP.toInt())
+        )
     }
 
     fun setPalette(newPalette: CoverPalette) {
@@ -482,14 +523,14 @@ class LibraryView(
         clipChildren = false
         clipToPadding = false
         contentColumn.orientation = LinearLayout.VERTICAL
-        contentColumn.setPadding(dp(16), dp(10), dp(16), 0)
+        contentColumn.setPadding(dp(16), dp(LibraryLayoutSpec.CONTENT_TOP_PADDING_DP.toInt()), dp(16), 0)
         addView(contentColumn, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         // 1. Header: Laguku title left + Koleksi & Utilitas top-right
         val headerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), 0, dp(4), dp(8))
+            setPadding(dp(4), 0, dp(4), dp(LibraryLayoutSpec.HEADER_BOTTOM_PADDING_DP.toInt()))
             clipChildren = false
             clipToPadding = false
         }
@@ -507,13 +548,14 @@ class LibraryView(
         headerSubtitleView.apply {
             setTextColor(0xA3FFFFFF.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            fontFeatureSettings = "tnum"
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             visibility = View.GONE
         }
         val pillOutlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
-                val radius = minOf(20f * density, view.height * 0.5f)
+                val radius = minOf(22f * density, view.height * 0.5f)
                 outline.setRoundRect(0, 0, view.width, view.height, radius)
             }
         }
@@ -523,8 +565,8 @@ class LibraryView(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(36)
-            background = LiquidGlassDrawable(context, 18f, palette, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
+            minimumHeight = dp(44)
+            background = LiquidGlassDrawable(context, 22f, palette, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
             elevation = 0f
             outlineProvider = pillOutlineProvider
             clipToOutline = true
@@ -541,7 +583,7 @@ class LibraryView(
         headerTitleCol.addView(headerSubtitleView)
         headerTitleCol.addView(
             drillBackBtn,
-            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)).apply { topMargin = dp(6) }
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(44)).apply { topMargin = dp(6) }
         )
 
         val btnH = (LibraryLayoutSpec.HEADER_BUTTON_HEIGHT_DP * density).toInt()
@@ -582,7 +624,7 @@ class LibraryView(
             outlineProvider = pillOutlineProvider
             clipToOutline = true
             contentDescription = context.getString(R.string.utilities_short)
-            setPadding(dp(11), dp(11), dp(11), dp(11))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT, utilitiesGlass)
             setOnClickListener { callbacks.onOpenUtilitiesClicked() }
         }
@@ -601,7 +643,12 @@ class LibraryView(
             clipToPadding = false
             isVerticalFadingEdgeEnabled = true
             setFadingEdgeLength(dp(28))
-            setPadding(0, dp(4), 0, dp(196))
+            setPadding(
+                0,
+                dp(LibraryLayoutSpec.LIST_TOP_PADDING_DP.toInt()),
+                0,
+                dp(LibraryLayoutSpec.LIST_BOTTOM_CLEARANCE_DP.toInt())
+            )
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                     val nextCompact = NavBarScrollMath.resolveCompactState(isNavBarCompact, dy)
@@ -841,15 +888,22 @@ class LibraryView(
                 val nowMs = SystemClock.elapsedRealtime()
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        miniSwipePointerId = event.getPointerId(0)
                         SpringAnimatorHelper.cancelSpring(miniPlayerPill, CHANNEL_MINI_SWIPE)
                         miniSwipeController.onDown(event.rawX, event.rawY, nowMs)
                         false
                     }
+                    MotionEvent.ACTION_POINTER_DOWN -> miniSwipePointerId != MotionEvent.INVALID_POINTER_ID
                     MotionEvent.ACTION_MOVE -> {
+                        if (miniSwipePointerId == MotionEvent.INVALID_POINTER_ID) return@setOnTouchListener false
+                        val pIdx = event.findPointerIndex(miniSwipePointerId)
+                        if (pIdx < 0) return@setOnTouchListener false
+                        val rawX = event.getX(pIdx) + (event.rawX - event.x)
+                        val rawY = event.getY(pIdx) + (event.rawY - event.y)
                         val prevState = miniSwipeController.state
                         miniSwipeController.onMove(
-                            x = event.rawX,
-                            y = event.rawY,
+                            x = rawX,
+                            y = rawY,
                             nowMs = nowMs,
                             touchSlopPx = touchSlop.toFloat(),
                             swipeThresholdPx = miniSwipeThresholdPx,
@@ -868,44 +922,17 @@ class LibraryView(
                             false
                         }
                     }
+                    MotionEvent.ACTION_POINTER_UP -> {
+                        val upId = event.getPointerId(event.actionIndex)
+                        if (upId != miniSwipePointerId) return@setOnTouchListener false
+                        val rawX = event.getX(event.actionIndex) + (event.rawX - event.x)
+                        finishMiniSwipe(v, rawX, isCancel = false)
+                    }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        v.parent?.requestDisallowInterceptTouchEvent(false)
-                        val wasHorizontal = miniSwipeController.state ==
-                            NowPlayingView.HorizontalSwipeCommitController.GestureState.HORIZONTAL_DRAG
-                        val isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
-                        val triggerDir = miniSwipeController.onRelease(
-                            x = event.rawX,
-                            isCancel = isCancel,
-                            swipeThresholdPx = miniSwipeThresholdPx
-                        )
-                        if (wasHorizontal) {
-                            val profile = if (SpringAnimatorHelper.isReducedMotionEnabled(context)) {
-                                SpringAnimatorHelper.SPRING_REDUCED_MOTION
-                            } else {
-                                SpringAnimatorHelper.SPRING_BOUNCY
-                            }
-                            SpringAnimatorHelper.animateSpring(
-                                key = miniPlayerPill,
-                                start = miniPlayerPill.translationX,
-                                target = 0f,
-                                stiffness = profile.stiffness,
-                                dampingRatio = profile.dampingRatio,
-                                valueThreshold = 0.25f,
-                                channel = CHANNEL_MINI_SWIPE,
-                                onUpdate = { tx -> miniPlayerPill.translationX = tx }
-                            )
-                            if (triggerDir > 0) {
-                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                callbacks.onNextTrack()
-                            } else if (triggerDir < 0) {
-                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                callbacks.onPreviousTrack()
-                            }
-                            true
-                        } else {
-                            miniPlayerPill.translationX = 0f
-                            false
-                        }
+                        if (miniSwipePointerId == MotionEvent.INVALID_POINTER_ID) return@setOnTouchListener false
+                        val pIdx = event.findPointerIndex(miniSwipePointerId).takeIf { it >= 0 } ?: 0
+                        val rawX = event.getX(pIdx) + (event.rawX - event.x)
+                        finishMiniSwipe(v, rawX, isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL)
                     }
                     else -> false
                 }
@@ -983,6 +1010,45 @@ class LibraryView(
             miniProgressBar,
             LayoutParams(LayoutParams.MATCH_PARENT, dp(3), Gravity.BOTTOM)
         )
+    }
+
+    private fun finishMiniSwipe(v: View, rawX: Float, isCancel: Boolean): Boolean {
+        miniSwipePointerId = MotionEvent.INVALID_POINTER_ID
+        v.parent?.requestDisallowInterceptTouchEvent(false)
+        val wasHorizontal = miniSwipeController.state ==
+            NowPlayingView.HorizontalSwipeCommitController.GestureState.HORIZONTAL_DRAG
+        val triggerDir = miniSwipeController.onRelease(
+            x = rawX,
+            isCancel = isCancel,
+            swipeThresholdPx = miniSwipeThresholdPx
+        )
+        if (wasHorizontal) {
+            val profile = if (SpringAnimatorHelper.isReducedMotionEnabled(context)) {
+                SpringAnimatorHelper.SPRING_REDUCED_MOTION
+            } else {
+                SpringAnimatorHelper.SPRING_BOUNCY
+            }
+            SpringAnimatorHelper.animateSpring(
+                key = miniPlayerPill,
+                start = miniPlayerPill.translationX,
+                target = 0f,
+                stiffness = profile.stiffness,
+                dampingRatio = profile.dampingRatio,
+                valueThreshold = 0.25f,
+                channel = CHANNEL_MINI_SWIPE,
+                onUpdate = { tx -> miniPlayerPill.translationX = tx }
+            )
+            if (triggerDir > 0) {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                callbacks.onNextTrack()
+            } else if (triggerDir < 0) {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                callbacks.onPreviousTrack()
+            }
+            return true
+        }
+        miniPlayerPill.translationX = 0f
+        return false
     }
 
     private fun buildBottomTabBar() {
@@ -1563,16 +1629,21 @@ class LibraryView(
             val ctx = parent.context
             val density = ctx.resources.displayMetrics.density
             val dp = { v: Int -> (v * density).toInt() }
-            val cornerPx = 18f * density
+            val cornerPx = LibraryLayoutSpec.ROW_CORNER_RADIUS_DP * density
 
-            val rowGlass = LiquidGlassDrawable(ctx, cornerRadiusDp = 18f, initialPalette = palette, rimWidthDp = 0.95f)
+            val rowGlass = LiquidGlassDrawable(
+                ctx,
+                cornerRadiusDp = LibraryLayoutSpec.ROW_CORNER_RADIUS_DP,
+                initialPalette = palette,
+                rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP
+            )
             val rowWrapper = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    bottomMargin = dp(9)
+                    bottomMargin = dp(LibraryLayoutSpec.ROW_SPACING_DP.toInt())
                 }
                 background = rowGlass
                 elevation = 0f
@@ -1588,35 +1659,46 @@ class LibraryView(
             val row = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(56)
-                setPadding(dp(12), dp(10), dp(14), dp(10))
+                minimumHeight = dp(LibraryLayoutSpec.ROW_MIN_HEIGHT_DP.toInt())
+                setPadding(
+                    dp(LibraryLayoutSpec.ROW_PADDING_START_DP.toInt()),
+                    dp(LibraryLayoutSpec.ROW_PADDING_TOP_DP.toInt()),
+                    dp(LibraryLayoutSpec.ROW_PADDING_END_DP.toInt()),
+                    dp(LibraryLayoutSpec.ROW_PADDING_BOTTOM_DP.toInt())
+                )
             }
 
+            val thumbRadiusPx = LibraryLayoutSpec.ROW_THUMB_RADIUS_DP * density
             val iconBadge = ImageView(ctx).apply {
                 scaleType = ImageView.ScaleType.CENTER_INSIDE
                 setPadding(dp(9), dp(9), dp(9), dp(9))
                 background = null
                 outlineProvider = object : ViewOutlineProvider() {
                     override fun getOutline(view: View, outline: android.graphics.Outline) {
-                        outline.setRoundRect(0, 0, view.width, view.height, 10f * density)
+                        outline.setRoundRect(0, 0, view.width, view.height, thumbRadiusPx)
                     }
                 }
                 clipToOutline = true
             }
             val textCol = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), 0, dp(8), 0)
+                setPadding(
+                    dp(LibraryLayoutSpec.ROW_TEXT_PADDING_START_DP.toInt()),
+                    0,
+                    dp(LibraryLayoutSpec.ROW_TEXT_PADDING_END_DP.toInt()),
+                    0
+                )
             }
             val primary = TextView(ctx).apply {
                 setTextColor(0xFFFFFFFF.toInt())
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, LibraryLayoutSpec.ROW_TITLE_SP)
                 typeface = TYPEFACE_MEDIUM
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
             val secondary = TextView(ctx).apply {
                 setTextColor(0xB3FFFFFF.toInt())
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, LibraryLayoutSpec.ROW_ARTIST_SP)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
@@ -1625,13 +1707,14 @@ class LibraryView(
 
             val trailing = TextView(ctx).apply {
                 setTextColor(0x99FFFFFF.toInt())
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, LibraryLayoutSpec.ROW_DURATION_SP)
                 fontFeatureSettings = "tnum"
                 gravity = Gravity.END
                 maxLines = 1
             }
 
-            row.addView(iconBadge, LinearLayout.LayoutParams(dp(40), dp(40)))
+            val thumbPx = dp(LibraryLayoutSpec.ROW_THUMB_SIZE_DP.toInt())
+            row.addView(iconBadge, LinearLayout.LayoutParams(thumbPx, thumbPx))
             row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             row.addView(trailing, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
 
@@ -1639,7 +1722,7 @@ class LibraryView(
 
             val folderBadgeBg = GradientDrawable().apply {
                 setColor(0x28FFFFFF)
-                cornerRadius = 10f * density
+                cornerRadius = thumbRadiusPx
             }
             val holder = EntryViewHolder(rowWrapper, rowGlass, iconBadge, primary, secondary, trailing, folderBadgeBg)
             rowWrapper.setOnClickListener {
