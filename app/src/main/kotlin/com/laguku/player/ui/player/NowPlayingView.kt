@@ -458,6 +458,206 @@ class NowPlayingView(
         }
     }
 
+    /**
+     * Pure JVM-testable 2-phase (Track + Momentum Release) horizontal mode slide controller
+     * for Sampul (0) <-> Disk (1) <-> Lirik (2) with Apple rubber-band edge resistance,
+     * exponential momentum projection (0.998), flick threshold (> 0.11 px/ms), and multi-touch lock.
+     */
+    class ModeSlideController {
+        data class ReleaseResult(
+            val targetModeIndex: Int,
+            val initialVelocityProgressPerSec: Float,
+            val modeChanged: Boolean
+        )
+
+        var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
+            private set
+        var isDragging: Boolean = false
+            private set
+        var currentProgress: Float = 0f
+            private set
+
+        private var startProgress: Float = 0f
+        private var startModeIndex: Int = 0
+        private var downX: Float = 0f
+        private var downY: Float = 0f
+        private var lastX: Float = 0f
+        private var lastTimeMs: Long = 0L
+        private var velocityPxPerMs: Float = 0f
+        private var horizontalLocked: Boolean = false
+        private var verticalRejected: Boolean = false
+
+        fun onDown(pointerId: Int, x: Float, y: Float, initialProgress: Float, nowMs: Long) {
+            if (activePointerId != MotionEvent.INVALID_POINTER_ID) return
+            activePointerId = pointerId
+            isDragging = false
+            horizontalLocked = false
+            verticalRejected = false
+            startProgress = initialProgress.coerceIn(0f, 2f)
+            startModeIndex = startProgress.roundToInt().coerceIn(0, 2)
+            currentProgress = startProgress
+            downX = x
+            downY = y
+            lastX = x
+            lastTimeMs = nowMs
+            velocityPxPerMs = 0f
+        }
+
+        fun onMove(
+            pointerId: Int,
+            x: Float,
+            y: Float,
+            pageWidthPx: Float,
+            touchSlopPx: Float,
+            nowMs: Long
+        ): Float {
+            if (pointerId != activePointerId || verticalRejected) return currentProgress
+            val dx = x - downX
+            val dy = y - downY
+
+            if (!horizontalLocked) {
+                if (abs(dy) > touchSlopPx && abs(dy) > abs(dx) * 1.15f) {
+                    verticalRejected = true
+                    return currentProgress
+                }
+                if (abs(dx) > touchSlopPx && abs(dx) > abs(dy) * 1.35f) {
+                    horizontalLocked = true
+                    isDragging = true
+                    lastX = x
+                    lastTimeMs = nowMs
+                }
+            }
+
+            if (horizontalLocked) {
+                val safeW = pageWidthPx.coerceAtLeast(1f)
+                val dtMs = (nowMs - lastTimeMs).coerceAtLeast(1L).toFloat()
+                val instV = (x - lastX) / dtMs
+                velocityPxPerMs = velocityPxPerMs * 0.35f + instV * 0.65f
+                lastX = x
+                lastTimeMs = nowMs
+
+                val rawProgress = startProgress - (dx / safeW)
+                currentProgress = computeRubberBandProgress(rawProgress, minProgress = 0f, maxProgress = 2f, dim = 1f)
+            }
+            return currentProgress
+        }
+
+        fun onRelease(pointerId: Int, pageWidthPx: Float, isCancel: Boolean): ReleaseResult {
+            if (pointerId != activePointerId) {
+                return ReleaseResult(startModeIndex, 0f, false)
+            }
+            val wasDrag = isDragging
+            val finalProgress = currentProgress
+            val vPxPerMs = velocityPxPerMs
+            val startIdx = startModeIndex
+            val safeW = pageWidthPx.coerceAtLeast(1f)
+            reset()
+
+            if (isCancel || !wasDrag) {
+                return ReleaseResult(startIdx, 0f, false)
+            }
+
+            val progressDelta = finalProgress - startIdx.toFloat()
+            val projectedDeltaPx = projectMomentumPx(vPxPerMs * 1000f)
+            val projectedProgress = finalProgress - (projectedDeltaPx / safeW).coerceIn(-1.2f, 1.2f)
+
+            val targetIdx = when {
+                abs(vPxPerMs) > FLICK_VELOCITY_THRESHOLD_PX_PER_MS -> {
+                    if (vPxPerMs < 0f) {
+                        maxOf(startIdx + 1, projectedProgress.roundToInt()).coerceIn(0, 2)
+                    } else {
+                        minOf(startIdx - 1, projectedProgress.roundToInt()).coerceIn(0, 2)
+                    }
+                }
+                abs(progressDelta) >= DISTANCE_COMMIT_FRACTION -> {
+                    if (progressDelta > 0f) {
+                        maxOf(startIdx + 1, finalProgress.roundToInt()).coerceIn(0, 2)
+                    } else {
+                        minOf(startIdx - 1, finalProgress.roundToInt()).coerceIn(0, 2)
+                    }
+                }
+                else -> finalProgress.roundToInt().coerceIn(0, 2)
+            }
+            val velProgressPerSec = (-vPxPerMs * 1000f / safeW).coerceIn(-8f, 8f)
+            return ReleaseResult(
+                targetModeIndex = targetIdx,
+                initialVelocityProgressPerSec = velProgressPerSec,
+                modeChanged = targetIdx != startIdx
+            )
+        }
+
+        fun reset() {
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            isDragging = false
+            horizontalLocked = false
+            verticalRejected = false
+            velocityPxPerMs = 0f
+        }
+
+        companion object {
+            const val RUBBER_BAND_CONSTANT = 0.55f
+            const val DECELERATION_RATE = 0.998f
+            const val FLICK_VELOCITY_THRESHOLD_PX_PER_MS = 0.11f
+            const val DISTANCE_COMMIT_FRACTION = 0.35f
+
+            fun computeRubberBandProgress(
+                rawProgress: Float,
+                minProgress: Float = 0f,
+                maxProgress: Float = 2f,
+                dim: Float = 1f
+            ): Float {
+                if (rawProgress in minProgress..maxProgress) return rawProgress
+                val safeDim = dim.coerceAtLeast(0.1f)
+                val bound = if (rawProgress < minProgress) minProgress else maxProgress
+                val overshoot = rawProgress - bound
+                val damped = (overshoot * safeDim * RUBBER_BAND_CONSTANT) /
+                    (safeDim + RUBBER_BAND_CONSTANT * abs(overshoot))
+                return bound + damped
+            }
+
+            fun projectMomentumPx(
+                velocityPxPerSec: Float,
+                decelerationRate: Float = DECELERATION_RATE
+            ): Float {
+                val d = decelerationRate.coerceIn(0.90f, 0.9995f)
+                return ((velocityPxPerSec / 1000f) * d) / (1f - d)
+            }
+        }
+    }
+
+    object LyricsHeaderLayoutMath {
+        const val HEADER_TOP_GAP_DP = 14f
+        const val MINI_COVER_SIZE_DP = LyricsMorphSpec.MINI_COVER_SIZE_DP
+        const val LIST_TOP_GAP_DP = 14f
+        const val MINI_COVER_META_GAP_DP = 12f
+
+        data class LyricsHeaderGeometry(
+            val lyricsHeaderTopY: Float,
+            val miniCoverCenterY: Float,
+            val lyricsListTopY: Float,
+            val lyricsContainerTopOffsetPx: Float
+        )
+
+        fun computeGeometry(
+            topHeaderBottomPx: Float,
+            stageFrameTopPx: Float,
+            density: Float
+        ): LyricsHeaderGeometry {
+            val d = density.coerceAtLeast(1f)
+            val headerTopY = topHeaderBottomPx + HEADER_TOP_GAP_DP * d
+            val miniCoverPx = MINI_COVER_SIZE_DP * d
+            val miniCenterY = headerTopY + miniCoverPx * 0.5f
+            val listTopY = headerTopY + miniCoverPx + LIST_TOP_GAP_DP * d
+            val containerOffset = (listTopY - stageFrameTopPx).coerceAtLeast(0f)
+            return LyricsHeaderGeometry(
+                lyricsHeaderTopY = headerTopY,
+                miniCoverCenterY = miniCenterY,
+                lyricsListTopY = listTopY,
+                lyricsContainerTopOffsetPx = containerOffset
+            )
+        }
+    }
+
     object ContinuousModeMorphMath {
         data class MorphState(
             val progress: Float,
@@ -465,6 +665,7 @@ class NowPlayingView(
             val coverScale: Float,
             val coverTx: Float,
             val coverTy: Float,
+            val coverContentAlpha: Float,
             val discHoleAlpha: Float,
             val vinylLayerAlpha: Float,
             val coverAuraAlpha: Float,
@@ -505,6 +706,15 @@ class NowPlayingView(
 
             val discHoleAlpha = if (p <= 1f) s1 else (1f - s2)
             val vinylLayerAlpha = discHoleAlpha
+            // Cross-materialize: fade static cover out as spinning VinylDiscVisualizerView takes over at p=1.0,
+            // then re-materialize the single cover seamlessly into the 44dp mini cover at p=2.0.
+            val coverContentAlpha = if (p <= 1f) {
+                val u = ((p - 0.22f) / 0.56f).coerceIn(0f, 1f)
+                1f - u * u * (3f - 2f * u)
+            } else {
+                val u = ((p - 1.18f) / 0.50f).coerceIn(0f, 1f)
+                u * u * (3f - 2f * u)
+            }
             val coverAuraAlpha = if (p <= 1f) 1f - 0.40f * t1 else 0.60f * (1f - t2)
 
             val metadataTx = metaToMiniDx * t2
@@ -521,6 +731,7 @@ class NowPlayingView(
                 coverScale = coverScale,
                 coverTx = coverTx,
                 coverTy = coverTy,
+                coverContentAlpha = coverContentAlpha,
                 discHoleAlpha = discHoleAlpha,
                 vinylLayerAlpha = vinylLayerAlpha,
                 coverAuraAlpha = coverAuraAlpha,
@@ -929,6 +1140,11 @@ class NowPlayingView(
     private val coverSwipeController = HorizontalSwipeCommitController()
     private val coverSwipeThresholdPx: Float = HorizontalSwipeCommitController.SWIPE_THRESHOLD_DP * density
     private val coverSwipeMaxOffsetPx: Float = HorizontalSwipeCommitController.MAX_SWIPE_OFFSET_DP * density
+    private var coverSwipePointerId: Int = MotionEvent.INVALID_POINTER_ID
+    private val modeSlideController = ModeSlideController()
+    private var lastAppliedLyricsTopOffsetPx: Int = -1
+    private var lastMiniCoverTopYInContent: Float = 0f
+    private var lastMiniCoverLeftXInContent: Float = 0f
 
     private var topInsetPx: Int = 0
     private var bottomInsetPx: Int = 0
@@ -936,6 +1152,9 @@ class NowPlayingView(
     private var currentCoverCornerRadiusPx: Float = 20f * density
     private val anchorPosA = IntArray(2)
     private val anchorPosB = IntArray(2)
+    private val anchorPosHeader = IntArray(2)
+    private val anchorPosStage = IntArray(2)
+    private val hitTestLoc = IntArray(2)
 
     private val ambientMeshView = AmbientMeshBackdropView(context)
     private val contentColumn = LinearLayout(context)
@@ -1126,10 +1345,12 @@ class NowPlayingView(
         hostActive = active
         vinylDiscView.setHostActive(active)
         if (!active) {
+            modeSlideController.reset()
+            coverSwipePointerId = MotionEvent.INVALID_POINTER_ID
             modeScrubPill.cancelActiveInteractions()
             seekWaveformView.cancelActiveAnimations()
             SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
-            SpringAnimatorHelper.cancelSpring(this, CHANNEL_POPOVER)
+            SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
             SpringAnimatorHelper.cancelSpring(playLoupeView)
             SpringAnimatorHelper.cancelSpring(coverCard, CHANNEL_COVER_DRAG)
             playLoupeView.translationX = 0f
@@ -1194,10 +1415,11 @@ class NowPlayingView(
         }
     }
 
-    fun isVisualizerDemanded(): Boolean = hostActive && displayMode == DisplayMode.VINYL_DISC
+    fun isVisualizerDemanded(): Boolean =
+        hostActive && (displayMode == DisplayMode.VINYL_DISC || modeProgress in 0.35f..1.65f)
 
     fun setVisualizerLevel(level: Float) {
-        if (displayMode == DisplayMode.VINYL_DISC && hostActive) {
+        if ((displayMode == DisplayMode.VINYL_DISC || modeProgress in 0.35f..1.65f) && hostActive) {
             vinylDiscView.setVisualizerLevel(level)
         }
     }
@@ -1588,6 +1810,8 @@ class NowPlayingView(
     }
 
     override fun onDetachedFromWindow() {
+        modeSlideController.reset()
+        coverSwipePointerId = MotionEvent.INVALID_POINTER_ID
         mainHandler.removeCallbacks(autoResumeRunnable)
         mainHandler.removeCallbacks(sleepDisplayTicker)
         ambientMeshView.setAnimationActive(false)
@@ -1773,25 +1997,48 @@ class NowPlayingView(
             false
         }
         coverContainer.setOnTouchListener { v, event ->
-            if (modeProgress > 1.5f) return@setOnTouchListener false
+            // In Lyrics mode, tap on the lowered 44dp mini-cover returns cleanly to Cover mode
+            if (modeProgress > 1.5f) {
+                if (event.actionMasked == MotionEvent.ACTION_DOWN && isPointInsideView(coverCard, event.rawX, event.rawY)) {
+                    return@setOnTouchListener true
+                }
+                if (event.actionMasked == MotionEvent.ACTION_UP && isPointInsideView(coverCard, event.rawX, event.rawY)) {
+                    setDisplayMode(DisplayMode.FULL_COVER, animate = true, syncScrub = true)
+                    return@setOnTouchListener true
+                }
+                return@setOnTouchListener false
+            }
+            // In Disk mode, cover is transparent/non-blocking so VinylDiscVisualizerView & mode slide own touches
+            if (modeProgress > 0.35f) return@setOnTouchListener false
             val nowMs = SystemClock.elapsedRealtime()
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    if (!isPointInsideView(coverCard, event.rawX, event.rawY)) {
+                        return@setOnTouchListener false
+                    }
+                    coverSwipePointerId = event.getPointerId(0)
                     SpringAnimatorHelper.cancelSpring(coverCard, CHANNEL_COVER_DRAG)
                     coverSwipeController.onDown(event.rawX, event.rawY, nowMs)
                     true
                 }
+                MotionEvent.ACTION_POINTER_DOWN -> coverSwipePointerId != MotionEvent.INVALID_POINTER_ID
                 MotionEvent.ACTION_MOVE -> {
+                    if (coverSwipePointerId == MotionEvent.INVALID_POINTER_ID) return@setOnTouchListener false
+                    val pIdx = event.findPointerIndex(coverSwipePointerId)
+                    if (pIdx < 0) return@setOnTouchListener true
+                    val rawX = event.getX(pIdx) + (event.rawX - event.x)
+                    val rawY = event.getY(pIdx) + (event.rawY - event.y)
                     val prevState = coverSwipeController.state
                     val collapse = coverSwipeController.onMove(
-                        x = event.rawX,
-                        y = event.rawY,
+                        x = rawX,
+                        y = rawY,
                         nowMs = nowMs,
                         touchSlopPx = touchSlop.toFloat(),
                         swipeThresholdPx = coverSwipeThresholdPx,
                         maxOffsetPx = coverSwipeMaxOffsetPx
                     )
                     if (collapse) {
+                        coverSwipePointerId = MotionEvent.INVALID_POINTER_ID
                         coverCard.translationX = 0f
                         onCollapse()
                         return@setOnTouchListener true
@@ -1808,43 +2055,184 @@ class NowPlayingView(
                     }
                     false
                 }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    val upId = event.getPointerId(event.actionIndex)
+                    if (upId != coverSwipePointerId) return@setOnTouchListener true
+                    val rawX = event.getX(event.actionIndex) + (event.rawX - event.x)
+                    finishCoverSwipe(v, rawX, isCancel = false)
+                }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    v.parent?.requestDisallowInterceptTouchEvent(false)
-                    val wasHorizontal = coverSwipeController.state == HorizontalSwipeCommitController.GestureState.HORIZONTAL_DRAG
-                    val isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
-                    val triggerDir = coverSwipeController.onRelease(
-                        x = event.rawX,
-                        isCancel = isCancel,
-                        swipeThresholdPx = coverSwipeThresholdPx
-                    )
-                    if (wasHorizontal) {
-                        val profile = if (SpringAnimatorHelper.isReducedMotionEnabled(context)) {
-                            SpringAnimatorHelper.SPRING_REDUCED_MOTION
-                        } else {
-                            SpringAnimatorHelper.SPRING_BOUNCY
-                        }
-                        SpringAnimatorHelper.animateSpring(
-                            key = coverCard,
-                            start = coverCard.translationX,
-                            target = 0f,
-                            stiffness = profile.stiffness,
-                            dampingRatio = profile.dampingRatio,
-                            valueThreshold = 0.25f,
-                            channel = CHANNEL_COVER_DRAG,
-                            onUpdate = { tx -> coverCard.translationX = tx }
-                        )
-                    } else {
-                        coverCard.translationX = 0f
-                    }
-                    if (triggerDir != 0) {
-                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        triggerTrackNavigation(triggerDir)
-                    }
-                    wasHorizontal
+                    if (coverSwipePointerId == MotionEvent.INVALID_POINTER_ID) return@setOnTouchListener false
+                    val pIdx = event.findPointerIndex(coverSwipePointerId).takeIf { it >= 0 } ?: 0
+                    val rawX = event.getX(pIdx) + (event.rawX - event.x)
+                    finishCoverSwipe(v, rawX, isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL)
                 }
                 else -> false
             }
         }
+    }
+
+    private fun finishCoverSwipe(v: View, rawX: Float, isCancel: Boolean): Boolean {
+        coverSwipePointerId = MotionEvent.INVALID_POINTER_ID
+        v.parent?.requestDisallowInterceptTouchEvent(false)
+        val wasHorizontal = coverSwipeController.state == HorizontalSwipeCommitController.GestureState.HORIZONTAL_DRAG
+        val triggerDir = coverSwipeController.onRelease(
+            x = rawX,
+            isCancel = isCancel,
+            swipeThresholdPx = coverSwipeThresholdPx
+        )
+        if (wasHorizontal) {
+            val profile = if (SpringAnimatorHelper.isReducedMotionEnabled(context)) {
+                SpringAnimatorHelper.SPRING_REDUCED_MOTION
+            } else {
+                SpringAnimatorHelper.SPRING_BOUNCY
+            }
+            SpringAnimatorHelper.animateSpring(
+                key = coverCard,
+                start = coverCard.translationX,
+                target = 0f,
+                stiffness = profile.stiffness,
+                dampingRatio = profile.dampingRatio,
+                valueThreshold = 0.25f,
+                channel = CHANNEL_COVER_DRAG,
+                onUpdate = { tx -> coverCard.translationX = tx }
+            )
+        } else {
+            coverCard.translationX = 0f
+        }
+        if (triggerDir != 0) {
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            triggerTrackNavigation(triggerDir)
+        }
+        return wasHorizontal
+    }
+
+    private fun isPointInsideView(view: View, rawX: Float, rawY: Float): Boolean {
+        if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return false
+        view.getLocationOnScreen(hitTestLoc)
+        val sx = view.scaleX
+        val sy = view.scaleY
+        val w = view.width * sx
+        val h = view.height * sy
+        val left = hitTestLoc[0].toFloat()
+        val top = hitTestLoc[1].toFloat()
+        return rawX >= left && rawX <= left + w && rawY >= top && rawY <= top + h
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        if (isModalOpen() || zenModeActive) return super.onInterceptTouchEvent(ev)
+        val nowMs = SystemClock.elapsedRealtime()
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val rawX = ev.rawX
+                val rawY = ev.rawY
+                // Never hijack bottom dock (seekbar, play loupe, scrub pill), top-right utility trigger, or lyric tuner
+                if (isPointInsideView(bottomControlDock, rawX, rawY) ||
+                    isPointInsideView(utilityTrigger, rawX, rawY) ||
+                    isPointInsideView(lyricTunerPanel, rawX, rawY) ||
+                    isPointInsideView(lyricTunerToggleBtn, rawX, rawY)
+                ) {
+                    modeSlideController.reset()
+                    return false
+                }
+                // In Full Cover mode, touches directly on coverCard belong strictly to 72dp track-change swipe
+                if (displayMode == DisplayMode.FULL_COVER &&
+                    modeProgress < 0.35f &&
+                    isPointInsideView(coverCard, rawX, rawY)
+                ) {
+                    modeSlideController.reset()
+                    return false
+                }
+                SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
+                modeSlideController.reset()
+                modeSlideController.onDown(ev.getPointerId(0), ev.x, ev.y, modeProgress, nowMs)
+                return false
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                return modeSlideController.isDragging
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (modeSlideController.activePointerId == MotionEvent.INVALID_POINTER_ID) return false
+                val pIdx = ev.findPointerIndex(modeSlideController.activePointerId)
+                if (pIdx < 0) return false
+                val pageW = (width.takeIf { it > 0 } ?: 1).toFloat()
+                val nextP = modeSlideController.onMove(
+                    pointerId = modeSlideController.activePointerId,
+                    x = ev.getX(pIdx),
+                    y = ev.getY(pIdx),
+                    pageWidthPx = pageW,
+                    touchSlopPx = touchSlop.toFloat(),
+                    nowMs = nowMs
+                )
+                if (modeSlideController.isDragging) {
+                    applyModeProgress(nextP)
+                    return true
+                }
+                return false
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                modeSlideController.reset()
+                return false
+            }
+        }
+        return super.onInterceptTouchEvent(ev)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (modeSlideController.activePointerId == MotionEvent.INVALID_POINTER_ID) {
+            return super.onTouchEvent(event)
+        }
+        val nowMs = SystemClock.elapsedRealtime()
+        val pageW = (width.takeIf { it > 0 } ?: 1).toFloat()
+        when (event.actionMasked) {
+            MotionEvent.ACTION_POINTER_DOWN -> return true
+            MotionEvent.ACTION_MOVE -> {
+                val pIdx = event.findPointerIndex(modeSlideController.activePointerId)
+                if (pIdx < 0) return true
+                val nextP = modeSlideController.onMove(
+                    pointerId = modeSlideController.activePointerId,
+                    x = event.getX(pIdx),
+                    y = event.getY(pIdx),
+                    pageWidthPx = pageW,
+                    touchSlopPx = touchSlop.toFloat(),
+                    nowMs = nowMs
+                )
+                if (modeSlideController.isDragging) {
+                    applyModeProgress(nextP)
+                }
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val upId = event.getPointerId(event.actionIndex)
+                if (upId != modeSlideController.activePointerId) return true
+                commitModeSlideRelease(upId, pageW, isCancel = false)
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                commitModeSlideRelease(
+                    pointerId = modeSlideController.activePointerId,
+                    pageWidthPx = pageW,
+                    isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
+                )
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private fun commitModeSlideRelease(pointerId: Int, pageWidthPx: Float, isCancel: Boolean) {
+        val result = modeSlideController.onRelease(pointerId, pageWidthPx, isCancel)
+        val targetMode = DisplayMode.entries.getOrElse(result.targetModeIndex) { DisplayMode.FULL_COVER }
+        if (!isCancel && result.modeChanged) {
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+        setDisplayMode(
+            mode = targetMode,
+            animate = true,
+            syncScrub = true,
+            initialVelocity = if (isCancel) 0f else result.initialVelocityProgressPerSec
+        )
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -2892,8 +3280,31 @@ class NowPlayingView(
         var metaToMiniDy = 0f
 
         if (coverW > 0 && topHeaderFrame.width > 0 && metadataBlock.width > 0) {
-            val miniCenterX = topHeaderFrame.left + dp(22).toFloat()
-            val miniCenterY = topHeaderFrame.top + dp(22).toFloat()
+            offsetInContentColumn(topHeaderFrame, anchorPosHeader)
+            offsetInContentColumn(stageFrame, anchorPosStage)
+            val topHeaderBottomY = (anchorPosHeader[1] + topHeaderFrame.height).toFloat()
+            val stageTopY = anchorPosStage[1].toFloat()
+            val headerGeom = LyricsHeaderLayoutMath.computeGeometry(
+                topHeaderBottomPx = topHeaderBottomY,
+                stageFrameTopPx = stageTopY,
+                density = density
+            )
+            val desiredLyricsTopMargin = headerGeom.lyricsContainerTopOffsetPx.roundToInt()
+            if (desiredLyricsTopMargin != lastAppliedLyricsTopOffsetPx) {
+                lastAppliedLyricsTopOffsetPx = desiredLyricsTopMargin
+                val lp = lyricsContainer.layoutParams as? LayoutParams
+                if (lp != null && lp.topMargin != desiredLyricsTopMargin) {
+                    lp.topMargin = desiredLyricsTopMargin
+                    lyricsContainer.layoutParams = lp
+                }
+            }
+
+            val miniLeftX = anchorPosHeader[0].toFloat()
+            lastMiniCoverLeftXInContent = miniLeftX
+            lastMiniCoverTopYInContent = headerGeom.lyricsHeaderTopY
+            val miniCenterX = miniLeftX + dp(22).toFloat()
+            val miniCenterY = headerGeom.miniCoverCenterY
+
             offsetInContentColumn(coverCard, anchorPosA)
             val coverRestCx = anchorPosA[0] + coverCard.width * 0.5f
             val coverRestCy = anchorPosA[1] + coverCard.height * 0.5f
@@ -2903,7 +3314,7 @@ class NowPlayingView(
             metadataBlock.pivotX = 0f
             metadataBlock.pivotY = metadataBlock.height * 0.5f
             offsetInContentColumn(metadataBlock, anchorPosB)
-            val miniMetaX = topHeaderFrame.left + dp(44 + 12).toFloat()
+            val miniMetaX = miniLeftX + (LyricsHeaderLayoutMath.MINI_COVER_SIZE_DP + LyricsHeaderLayoutMath.MINI_COVER_META_GAP_DP) * density
             val miniMetaCy = miniCenterY
             val metaRestX = anchorPosB[0].toFloat()
             val metaRestCy = anchorPosB[1] + metadataBlock.height * 0.5f
@@ -2920,8 +3331,10 @@ class NowPlayingView(
             metaToMiniDy = metaToMiniDy
         )
 
-        coverContainer.visibility = View.VISIBLE
+        val showCover = state.coverContentAlpha > 0.01f
+        coverContainer.visibility = if (showCover) View.VISIBLE else View.INVISIBLE
         coverContainer.alpha = 1f
+        coverCard.alpha = state.coverContentAlpha
         coverCard.scaleX = state.coverScale
         coverCard.scaleY = state.coverScale
         coverCard.translationX = state.coverTx
@@ -2935,17 +3348,31 @@ class NowPlayingView(
             coverPlaceholder.invalidateOutline()
         }
 
-        discCenterOverlay.setOverlayAlpha(state.discHoleAlpha)
+        discCenterOverlay.setOverlayAlpha(state.discHoleAlpha * state.coverContentAlpha)
         coverAuraView.alpha = state.coverAuraAlpha
-        vinylDiscView.visibility = if (state.vinylLayerAlpha > 0.01f) View.VISIBLE else View.GONE
-        vinylDiscView.alpha = state.vinylLayerAlpha
+
+        val showVinyl = state.vinylLayerAlpha > 0.01f || (p in 0.35f..1.65f)
+        if (showVinyl) {
+            if (vinylDiscView.visibility != View.VISIBLE) {
+                vinylDiscView.visibility = View.VISIBLE
+            }
+            vinylDiscView.alpha = state.vinylLayerAlpha
+            val vinylScale = 0.94f + 0.06f * state.vinylLayerAlpha
+            vinylDiscView.scaleX = vinylScale
+            vinylDiscView.scaleY = vinylScale
+            vinylDiscView.setPlaying(isPlayingState && p > 0.35f && p < 1.65f)
+        } else if (vinylDiscView.visibility != View.GONE) {
+            vinylDiscView.visibility = View.GONE
+            vinylDiscView.alpha = 0f
+        }
 
         metadataBlock.translationX = state.metadataTx
         metadataBlock.translationY = state.metadataTy
         metadataBlock.scaleX = state.metadataScale
         metadataBlock.scaleY = state.metadataScale
 
-        passiveHeader.alpha = state.passiveHeaderAlpha
+        // Keep top passive header cleanly visible above the lowered Lyrics mini-header
+        passiveHeader.alpha = 1f
         favoriteButton.alpha = state.favQueueAlpha
         favoriteButton.isEnabled = state.favQueueAlpha > 0.5f
         queueButton.alpha = state.favQueueAlpha
@@ -2956,9 +3383,18 @@ class NowPlayingView(
         lyricsContainer.alpha = state.lyricsAlpha
         lyricsContainer.scaleX = state.lyricsScale
         lyricsContainer.scaleY = state.lyricsScale
+
+        if (!modeScrubPill.isActivelyScrubbing()) {
+            modeScrubPill.setVisualProgress(p)
+        }
     }
 
-    private fun setDisplayMode(mode: DisplayMode, animate: Boolean, syncScrub: Boolean = true) {
+    private fun setDisplayMode(
+        mode: DisplayMode,
+        animate: Boolean,
+        syncScrub: Boolean = true,
+        initialVelocity: Float = 0f
+    ) {
         displayMode = mode
         if (syncScrub) {
             modeScrubPill.setSelectedIndex(mode.ordinal, animate = animate)
@@ -2982,10 +3418,13 @@ class NowPlayingView(
                 dampingRatio = smooth.dampingRatio,
                 valueThreshold = 0.002f,
                 channel = CHANNEL_MODE_MORPH,
+                initialVelocity = initialVelocity,
                 onUpdate = { p -> applyModeProgress(p) },
                 onEnd = { applyModeProgress(targetProgress) }
             )
         }
+
+        vinylDiscView.setPlaying(isPlayingState && mode == DisplayMode.VINYL_DISC)
 
         if (::lyricsAdapter.isInitialized) {
             lyricsAdapter.setLyricsModeActive(mode == DisplayMode.LYRICS_FOCUS)

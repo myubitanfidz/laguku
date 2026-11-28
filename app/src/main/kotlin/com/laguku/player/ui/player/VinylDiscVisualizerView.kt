@@ -9,10 +9,8 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Shader
 import android.graphics.SweepGradient
-import android.os.SystemClock
 import android.view.Choreographer
 import android.view.GestureDetector
-import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -27,6 +25,43 @@ import com.laguku.player.ui.motion.SpringAnimatorHelper
  * and zero-allocation PCM ripple rings.
  */
 class VinylDiscVisualizerView(context: Context) : View(context) {
+
+    /**
+     * Pure JVM-testable vinyl turntable rotation physics with inertial spin-up,
+     * smooth coast-to-stop preserving exact stopping angle, and Reduce Motion freeze.
+     */
+    class TurntablePhysics(
+        private val targetDegPerSec: Float = TARGET_DEG_PER_SEC,
+        private val inertiaUpSeconds: Float = INERTIA_UP_SECONDS,
+        private val inertiaDownSeconds: Float = INERTIA_DOWN_SECONDS
+    ) {
+        var discAngleDeg: Float = 0f
+            private set
+        var currentSpeedDegPerSec: Float = 0f
+            private set
+
+        fun step(dtSec: Float, isPlaying: Boolean, reducedMotion: Boolean): Boolean {
+            if (reducedMotion) {
+                currentSpeedDegPerSec = 0f
+                return false
+            }
+            if (dtSec <= 0f) return isPlaying || currentSpeedDegPerSec > COAST_STOP_EPSILON
+            val targetSpeed = if (isPlaying) targetDegPerSec else 0f
+            val inertiaSeconds = if (isPlaying) inertiaUpSeconds else inertiaDownSeconds
+            val inertiaRate = (dtSec / inertiaSeconds).coerceIn(0f, 1f)
+            currentSpeedDegPerSec += (targetSpeed - currentSpeedDegPerSec) * inertiaRate
+            if (!isPlaying && currentSpeedDegPerSec <= COAST_STOP_EPSILON) {
+                currentSpeedDegPerSec = 0f
+                return false
+            }
+            discAngleDeg = (discAngleDeg + currentSpeedDegPerSec * dtSec) % 360f
+            return true
+        }
+
+        fun stopSpeedOnly() {
+            currentSpeedDegPerSec = 0f
+        }
+    }
 
     var onNext: (() -> Unit)? = null
     var onPrevious: (() -> Unit)? = null
@@ -48,9 +83,7 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
 
     private var isPlaying: Boolean = false
     private var isHostActive: Boolean = true
-    private var discAngleDeg: Float = 0f
-    private var currentSpeedDegPerSec: Float = 0f
-    private var targetSpeedDegPerSec: Float = 0f
+    private val turntablePhysics = TurntablePhysics()
     private var lastFrameNs: Long = 0L
     private var choreographerRunning: Boolean = false
 
@@ -104,10 +137,6 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
     private var cachedSpindleRadius = 0f
     private var cachedMaxAvail = 0f
 
-    private val swipeController = NowPlayingView.HorizontalSwipeCommitController()
-    private val swipeThresholdPx = NowPlayingView.HorizontalSwipeCommitController.SWIPE_THRESHOLD_DP * density
-    private val maxSwipeOffsetPx = NowPlayingView.HorizontalSwipeCommitController.MAX_SWIPE_OFFSET_DP * density
-
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             if (!shouldKeepAnimating()) {
@@ -121,20 +150,17 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
             }
             lastFrameNs = frameTimeNanos
 
-            val inertiaSeconds = if (isPlaying) INERTIA_UP_SECONDS else INERTIA_DOWN_SECONDS
-            val inertiaRate = (dtSec / inertiaSeconds).coerceIn(0f, 1f)
-            currentSpeedDegPerSec += (targetSpeedDegPerSec - currentSpeedDegPerSec) * inertiaRate
-            discAngleDeg = (discAngleDeg + currentSpeedDegPerSec * dtSec) % 360f
+            val reducedMotion = SpringAnimatorHelper.isReducedMotionEnabled(context)
+            val spinning = turntablePhysics.step(dtSec, isPlaying, reducedMotion)
 
             smoothedVisualizerLevel += (targetVisualizerLevel - smoothedVisualizerLevel) * 0.25f
-            if (smoothedVisualizerLevel > 0.01f || isPlaying) {
+            if (!reducedMotion && (smoothedVisualizerLevel > 0.01f || isPlaying)) {
                 for (i in ringPhases.indices) {
                     ringPhases[i] = (ringPhases[i] + dtSec * 0.55f) % 1f
                 }
             }
 
-            if (!isPlaying && currentSpeedDegPerSec <= 0.15f && smoothedVisualizerLevel <= 0.01f) {
-                currentSpeedDegPerSec = 0f
+            if (!spinning && !isPlaying && smoothedVisualizerLevel <= 0.01f) {
                 smoothedVisualizerLevel = 0f
                 invalidate()
                 stopLoop()
@@ -185,7 +211,6 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
     fun setPlaying(playing: Boolean) {
         if (this.isPlaying == playing) return
         this.isPlaying = playing
-        targetSpeedDegPerSec = if (playing) TARGET_DEG_PER_SEC else 0f
         updateLoopState()
     }
 
@@ -194,6 +219,10 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
         isHostActive = active
         updateLoopState()
     }
+
+    fun getDiscAngleDeg(): Float = turntablePhysics.discAngleDeg
+
+    fun getCurrentSpeedDegPerSec(): Float = turntablePhysics.currentSpeedDegPerSec
 
     fun setVisualizerLevel(level: Float) {
         targetVisualizerLevel = level.coerceIn(0f, 1f)
@@ -239,10 +268,11 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
     }
 
     private fun shouldKeepAnimating(): Boolean {
+        if (SpringAnimatorHelper.isReducedMotionEnabled(context)) return false
         return isHostActive &&
             isAttachedToWindow &&
             visibility == VISIBLE &&
-            (isPlaying || currentSpeedDegPerSec > 0.15f || smoothedVisualizerLevel > 0.01f)
+            (isPlaying || turntablePhysics.currentSpeedDegPerSec > COAST_STOP_EPSILON || smoothedVisualizerLevel > 0.01f)
     }
 
     private fun updateLoopState() {
@@ -250,8 +280,8 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
             startLoop()
         } else {
             stopLoop()
-            if (!isHostActive || visibility != VISIBLE) {
-                currentSpeedDegPerSec = 0f
+            if (!isHostActive || visibility != VISIBLE || SpringAnimatorHelper.isReducedMotionEnabled(context)) {
+                turntablePhysics.stopSpeedOnly()
                 smoothedVisualizerLevel = 0f
             }
         }
@@ -327,7 +357,7 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
         // 2. Rotating Vinyl Platter + Grooves + 1:1 Center Label
         canvas.save()
         canvas.translate(cx, cy)
-        canvas.rotate(discAngleDeg)
+        canvas.rotate(turntablePhysics.discAngleDeg)
 
         canvas.drawCircle(0f, 0f, discRadius, vinylBasePaint)
         for (i in 0 until GROOVE_COUNT) {
@@ -361,77 +391,33 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
         }
     }
 
+    private var downY: Float = 0f
+    private var downX: Float = 0f
+    private var collapseTriggered: Boolean = false
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         gestureDetector.onTouchEvent(event)
-        val nowMs = SystemClock.elapsedRealtime()
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                SpringAnimatorHelper.cancelSpring(this, CHANNEL_VINYL_SWIPE)
-                swipeController.onDown(event.rawX, event.rawY, nowMs)
+                downX = event.rawX
+                downY = event.rawY
+                collapseTriggered = false
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                val prevState = swipeController.state
-                val collapse = swipeController.onMove(
-                    x = event.rawX,
-                    y = event.rawY,
-                    nowMs = nowMs,
-                    touchSlopPx = touchSlop.toFloat(),
-                    swipeThresholdPx = swipeThresholdPx,
-                    maxOffsetPx = maxSwipeOffsetPx
-                )
-                if (collapse) {
-                    translationX = 0f
-                    onCollapse?.invoke()
-                    return true
-                }
-                if (swipeController.state == NowPlayingView.HorizontalSwipeCommitController.GestureState.HORIZONTAL_DRAG) {
-                    if (prevState != NowPlayingView.HorizontalSwipeCommitController.GestureState.HORIZONTAL_DRAG) {
-                        parent?.requestDisallowInterceptTouchEvent(true)
+                if (!collapseTriggered) {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (dy > touchSlop * 5f && dy > kotlin.math.abs(dx) * 1.4f) {
+                        collapseTriggered = true
+                        onCollapse?.invoke()
+                        return true
                     }
-                    if (swipeController.thresholdCrossedThisMove) {
-                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    }
-                    translationX = swipeController.translationX
-                    return true
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                parent?.requestDisallowInterceptTouchEvent(false)
-                val wasHorizontal = swipeController.state == NowPlayingView.HorizontalSwipeCommitController.GestureState.HORIZONTAL_DRAG
-                val isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
-                val triggerDir = swipeController.onRelease(
-                    x = event.rawX,
-                    isCancel = isCancel,
-                    swipeThresholdPx = swipeThresholdPx
-                )
-                if (wasHorizontal) {
-                    val profile = if (SpringAnimatorHelper.isReducedMotionEnabled(context)) {
-                        SpringAnimatorHelper.SPRING_REDUCED_MOTION
-                    } else {
-                        SpringAnimatorHelper.SPRING_BOUNCY
-                    }
-                    SpringAnimatorHelper.animateSpring(
-                        key = this,
-                        start = translationX,
-                        target = 0f,
-                        stiffness = profile.stiffness,
-                        dampingRatio = profile.dampingRatio,
-                        valueThreshold = 0.25f,
-                        channel = CHANNEL_VINYL_SWIPE,
-                        onUpdate = { tx -> translationX = tx }
-                    )
-                } else {
-                    translationX = 0f
-                }
-                if (triggerDir > 0) {
-                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    onNext?.invoke()
-                } else if (triggerDir < 0) {
-                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    onPrevious?.invoke()
-                }
+                collapseTriggered = false
                 return true
             }
         }
@@ -442,8 +428,8 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
         internal const val TARGET_DEG_PER_SEC = 24f // 360 deg / 15s
         private const val INERTIA_UP_SECONDS = 0.45f
         private const val INERTIA_DOWN_SECONDS = 0.65f
+        private const val COAST_STOP_EPSILON = 0.15f
         private const val GROOVE_COUNT = 16
-        private const val CHANNEL_VINYL_SWIPE = 26
 
         private val SHEEN_COLORS = intArrayOf(
             0x00FFFFFF,

@@ -998,6 +998,109 @@ class MotionAndInteractiveUiTest {
         assertEquals(-320f, s2.metadataTy, 0.001f)
         assertEquals(1f, s2.lyricsAlpha, 0.001f)
         assertEquals(0f, s2.discHoleAlpha, 0.001f)
+        // Mode Disk (1.0) must clear static cover completely so spinning VinylDiscVisualizerView is unobstructed
+        assertEquals(1f, s0.coverContentAlpha, 0.001f)
+        assertEquals(0f, s1.coverContentAlpha, 0.001f)
+        assertEquals(1f, s1.vinylLayerAlpha, 0.001f)
+        assertEquals(1f, s2.coverContentAlpha, 0.001f)
+        assertEquals(0f, s2.vinylLayerAlpha, 0.001f)
+    }
+
+    @Test
+    fun modeSlideController_tracksRubberBandIgnoresSecondTouchAndCommitsOnDistanceOrFlick() {
+        val ctrl = NowPlayingView.ModeSlideController()
+        val pageW = 360f
+
+        // Edge rubber-band formula: (overshoot * dim * 0.55) / (dim + 0.55 * abs(overshoot))
+        val expectedOvershoot = (-0.4f * 1f * 0.55f) / (1f + 0.55f * 0.4f)
+        assertEquals(
+            expectedOvershoot,
+            NowPlayingView.ModeSlideController.computeRubberBandProgress(-0.4f, minProgress = 0f, maxProgress = 2f, dim = 1f),
+            0.0001f
+        )
+
+        // Apple momentum projection at deceleration 0.998
+        val projected = NowPlayingView.ModeSlideController.projectMomentumPx(velocityPxPerSec = -500f)
+        assertTrue("Negative flick must project negative displacement, got $projected", projected < -200f)
+
+        // 1. Multi-touch protection: second pointer cannot hijack active drag
+        ctrl.onDown(pointerId = 1, x = 200f, y = 300f, initialProgress = 0f, nowMs = 1_000L)
+        assertEquals(0f, ctrl.onMove(pointerId = 2, x = 20f, y = 300f, pageWidthPx = pageW, touchSlopPx = 12f, nowMs = 1_020L), 0.0001f)
+        assertFalse(ctrl.isDragging)
+
+        // 2. Slow drag > 35% width from Sampul (0) -> commits to Disk (1)
+        val pDrag = ctrl.onMove(pointerId = 1, x = 50f, y = 300f, pageWidthPx = pageW, touchSlopPx = 12f, nowMs = 1_200L)
+        assertTrue(ctrl.isDragging)
+        assertTrue("Expected modeProgress > 0.35, got $pDrag", pDrag > 0.35f)
+        val dragRelease = ctrl.onRelease(pointerId = 1, pageWidthPx = pageW, isCancel = false)
+        assertEquals(1, dragRelease.targetModeIndex)
+        assertTrue(dragRelease.modeChanged)
+
+        // 3. Fast flick (> 0.11 px/ms) with short drag from Disk (1) -> commits to Lirik (2)
+        ctrl.onDown(pointerId = 5, x = 240f, y = 300f, initialProgress = 1f, nowMs = 2_000L)
+        ctrl.onMove(pointerId = 5, x = 220f, y = 300f, pageWidthPx = pageW, touchSlopPx = 12f, nowMs = 2_020L)
+        ctrl.onMove(pointerId = 5, x = 180f, y = 300f, pageWidthPx = pageW, touchSlopPx = 12f, nowMs = 2_040L) // -2.0 px/ms
+        val flickRelease = ctrl.onRelease(pointerId = 5, pageWidthPx = pageW, isCancel = false)
+        assertEquals(2, flickRelease.targetModeIndex)
+        assertTrue(flickRelease.modeChanged)
+        assertTrue("Spring release must inherit finger velocity", kotlin.math.abs(flickRelease.initialVelocityProgressPerSec) > 0.5f)
+
+        // 4. Cancel snaps back to starting mode
+        ctrl.onDown(pointerId = 9, x = 100f, y = 300f, initialProgress = 2f, nowMs = 3_000L)
+        ctrl.onMove(pointerId = 9, x = 280f, y = 300f, pageWidthPx = pageW, touchSlopPx = 12f, nowMs = 3_060L)
+        val cancelRelease = ctrl.onRelease(pointerId = 9, pageWidthPx = pageW, isCancel = true)
+        assertEquals(2, cancelRelease.targetModeIndex)
+        assertFalse(cancelRelease.modeChanged)
+    }
+
+    @Test
+    fun vinylTurntablePhysics_rotatesContinuouslyCoastsWithoutAngleResetAndStopsInReduceMotion() {
+        val physics = VinylDiscVisualizerView.TurntablePhysics()
+        assertEquals(0f, physics.discAngleDeg, 0.0001f)
+
+        // Spin up for 2 seconds at 60fps while playing
+        for (i in 0 until 120) {
+            physics.step(dtSec = 1f / 60f, isPlaying = true, reducedMotion = false)
+        }
+        val angleAtPause = physics.discAngleDeg
+        assertTrue("Vinyl must rotate continuously when playing, angle=$angleAtPause", angleAtPause > 30f)
+        assertTrue("Speed should approach ~24 deg/s, got ${physics.currentSpeedDegPerSec}", physics.currentSpeedDegPerSec > 20f)
+
+        // Pause -> inertial coast-to-stop, never jumps back to 0f
+        var ticks = 0
+        while (physics.currentSpeedDegPerSec > 0f && ticks < 400) {
+            physics.step(dtSec = 1f / 60f, isPlaying = false, reducedMotion = false)
+            ticks++
+        }
+        assertEquals(0f, physics.currentSpeedDegPerSec, 0.001f)
+        assertTrue("Vinyl must stop at coasted angle without resetting to 0", physics.discAngleDeg >= angleAtPause)
+
+        // Reduce motion -> zero rotation advance
+        val frozenAngle = physics.discAngleDeg
+        for (i in 0 until 60) {
+            physics.step(dtSec = 1f / 60f, isPlaying = true, reducedMotion = true)
+        }
+        assertEquals(0f, physics.currentSpeedDegPerSec, 0.0001f)
+        assertEquals(frozenAngle, physics.discAngleDeg, 0.0001f)
+    }
+
+    @Test
+    fun lyricsHeaderLayoutMath_anchorsBelowTopHeaderWithoutOverlapAcrossDensities() {
+        for (density in listOf(1f, 2f, 3f, 3.5f)) {
+            val topHeaderBottom = 56f * density
+            val stageFrameTop = topHeaderBottom + 6f * density
+            val geom = NowPlayingView.LyricsHeaderLayoutMath.computeGeometry(
+                topHeaderBottomPx = topHeaderBottom,
+                stageFrameTopPx = stageFrameTop,
+                density = density
+            )
+            val minHeaderTop = topHeaderBottom + 14f * density
+            val minListTop = geom.lyricsHeaderTopY + 58f * density
+            assertTrue("lyricsHeaderTopY must sit >= topHeaderBottom + 14dp", geom.lyricsHeaderTopY >= minHeaderTop - 0.01f)
+            assertTrue("lyricsListTopY must sit >= lyricsHeaderTopY + 58dp", geom.lyricsListTopY >= minListTop - 0.01f)
+            assertEquals(geom.lyricsHeaderTopY + 22f * density, geom.miniCoverCenterY, 0.01f)
+            assertTrue("lyricsContainerTopOffsetPx must clear mini cover + gap", geom.lyricsContainerTopOffsetPx >= 66f * density - 0.01f)
+        }
     }
 
     @Test

@@ -99,12 +99,11 @@ class InteractiveGlassScrubView(
         ): Float {
             if (minBound >= maxBound) return minBound
             if (position in minBound..maxBound) return position
-            val overshootLimit = maxOvershoot.coerceAtLeast(1f)
+            val dim = maxOvershoot.coerceAtLeast(1f)
             val bound = if (position < minBound) minBound else maxBound
-            val delta = position - bound
-            val sign = if (delta < 0f) -1f else 1f
-            val damped = (1f - 1f / (abs(delta) * 0.55f / overshootLimit + 1f)) * overshootLimit
-            return bound + sign * damped
+            val overshoot = position - bound
+            val damped = (overshoot * dim * 0.55f) / (dim + 0.55f * abs(overshoot))
+            return bound + damped
         }
 
         fun nearestSlotIndex(centerX: Float, slotCenters: FloatArray): Int {
@@ -224,9 +223,11 @@ class InteractiveGlassScrubView(
     private var capsuleScaleY: Float = 1f
     private var indicatorInitialized: Boolean = false
 
+    private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var downX: Float = 0f
     private var lastMoveX: Float = 0f
     private var lastMoveTimeMs: Long = 0L
+    private var lastVelocityPxPerSec: Float = 0f
     private var isPressedScrub: Boolean = false
     private var hasDragged: Boolean = false
     private var neutralLensMode: Boolean = false
@@ -353,6 +354,23 @@ class InteractiveGlassScrubView(
         moveCapsuleToSlot(target, animate)
     }
 
+    fun isActivelyScrubbing(): Boolean = isPressedScrub
+
+    fun setVisualProgress(progress: Float) {
+        if (isPressedScrub || slotCenters.size < 2) return
+        val maxIdx = slotCenters.lastIndex
+        val p = progress.coerceIn(0f, maxIdx.toFloat())
+        val low = p.toInt().coerceIn(0, maxIdx)
+        val high = (low + 1).coerceIn(0, maxIdx)
+        val frac = (p - low).coerceIn(0f, 1f)
+        SpringAnimatorHelper.cancelSpring(this, CHANNEL_CENTER)
+        SpringAnimatorHelper.cancelSpring(this, CHANNEL_WIDTH)
+        capsuleCenterX = slotCenters[low] + (slotCenters[high] - slotCenters[low]) * frac
+        capsuleWidth = slotWidths[low] + (slotWidths[high] - slotWidths[low]) * frac
+        indicatorInitialized = true
+        invalidate()
+    }
+
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
         val count = slotsRow.childCount
@@ -425,10 +443,15 @@ class InteractiveGlassScrubView(
         val nowMs = SystemClock.elapsedRealtime()
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (isPressedScrub) return true
+                activePointerId = event.getPointerId(0)
+                val x = event.x
+                val y = event.y
                 parent?.requestDisallowInterceptTouchEvent(true)
-                downX = event.x
-                lastMoveX = event.x
+                downX = x
+                lastMoveX = x
                 lastMoveTimeMs = nowMs
+                lastVelocityPxPerSec = 0f
                 isPressedScrub = true
                 hasDragged = false
                 previewIndex = selectedIndex
@@ -442,9 +465,9 @@ class InteractiveGlassScrubView(
                     preferAccentGlow = !neutralLensMode
                 )
                 indicatorGlass.setMotionState(0f, touchActive = true)
-                indicatorGlass.setFingertipIllumination(event.x - indicatorBounds.left, event.y - indicatorBounds.top, 1f)
-                containerGlass.setFingertipIllumination(event.x, event.y, 0.55f)
-                SpringAnimatorHelper.broadcastNeighborLightBleed(this, event.x, event.y, active = true)
+                indicatorGlass.setFingertipIllumination(x - indicatorBounds.left, y - indicatorBounds.top, 1f)
+                containerGlass.setFingertipIllumination(x, y, 0.55f)
+                SpringAnimatorHelper.broadcastNeighborLightBleed(this, x, y, active = true)
                 if (!reduced) {
                     animateCapsuleScale(
                         SpringAnimatorHelper.GelPhysicsMath.ACTIVE_LIFT_SCALE,
@@ -455,27 +478,37 @@ class InteractiveGlassScrubView(
                 return true
             }
 
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                // Multi-touch protection: ignore secondary fingers while active drag is running
+                return isPressedScrub
+            }
+
             MotionEvent.ACTION_MOVE -> {
                 if (!isPressedScrub) return false
+                val pIdx = event.findPointerIndex(activePointerId)
+                if (pIdx < 0) return true
+                val x = event.getX(pIdx)
+                val y = event.getY(pIdx)
                 val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
-                val dx = event.x - downX
+                val dx = x - downX
                 if (!hasDragged && abs(dx) > touchSlop * 0.4f) {
                     hasDragged = true
                 }
-                indicatorGlass.setFingertipIllumination(event.x - indicatorBounds.left, event.y - indicatorBounds.top, 1f)
-                containerGlass.setFingertipIllumination(event.x, event.y, 0.55f)
-                SpringAnimatorHelper.broadcastNeighborLightBleed(this, event.x, event.y, active = true)
+                indicatorGlass.setFingertipIllumination(x - indicatorBounds.left, y - indicatorBounds.top, 1f)
+                containerGlass.setFingertipIllumination(x, y, 0.55f)
+                SpringAnimatorHelper.broadcastNeighborLightBleed(this, x, y, active = true)
                 if (hasDragged) {
                     SpringAnimatorHelper.cancelSpring(this, CHANNEL_CENTER)
                     SpringAnimatorHelper.cancelSpring(this, CHANNEL_WIDTH)
                     val dtSec = ((nowMs - lastMoveTimeMs).coerceAtLeast(1L)) / 1000f
-                    val vx = (event.x - lastMoveX) / dtSec
-                    lastMoveX = event.x
+                    val vx = (x - lastMoveX) / dtSec
+                    lastVelocityPxPerSec = lastVelocityPxPerSec * 0.35f + vx * 0.65f
+                    lastMoveX = x
                     lastMoveTimeMs = nowMs
 
                     val firstC = slotCenters[0]
                     val lastC = slotCenters[slotCenters.lastIndex]
-                    val clampedCenter = ScrubMath.computeRubberBand(event.x, firstC, lastC, maxOvershootPx)
+                    val clampedCenter = ScrubMath.computeRubberBand(x, firstC, lastC, maxOvershootPx)
                     capsuleCenterX = clampedCenter
                     capsuleWidth = ScrubMath.interpolateSlotWidth(clampedCenter, slotCenters, slotWidths)
                     onContinuousProgressChanged?.invoke(computeContinuousProgress(clampedCenter))
@@ -499,46 +532,87 @@ class InteractiveGlassScrubView(
                 return true
             }
 
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (!isPressedScrub) return false
+                val upId = event.getPointerId(event.actionIndex)
+                if (upId != activePointerId) return true
+                // Active finger lifted while secondary finger remained: treat as release
+                return finishScrubInteraction(
+                    x = event.getX(event.actionIndex),
+                    y = event.getY(event.actionIndex),
+                    isCancel = false
+                )
+            }
+
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (!isPressedScrub) return false
-                isPressedScrub = false
-                mainHandler.removeCallbacks(dwellRunnable)
-                parent?.requestDisallowInterceptTouchEvent(false)
-                val isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
-                val target = if (isCancel) {
-                    selectedIndex
-                } else if (hasDragged) {
-                    ScrubMath.nearestSlotIndex(capsuleCenterX, slotCenters)
-                } else {
-                    ScrubMath.nearestSlotIndex(event.x, slotCenters)
-                }
-                selectedIndex = target
-                previewIndex = target
-                indicatorGlass.setTintProfile(
-                    baseFraction = if (neutralLensMode) 0.22f else 0.28f,
-                    accentFraction = if (neutralLensMode) 0.10f else 0.42f,
-                    preferAccentGlow = !neutralLensMode
+                val pIdx = event.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                return finishScrubInteraction(
+                    x = event.getX(pIdx),
+                    y = event.getY(pIdx),
+                    isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
                 )
-                indicatorGlass.setMotionState(0f, touchActive = false)
-                indicatorGlass.setGelDeformation(1f, 1f)
-                indicatorGlass.setFingertipIllumination(event.x, event.y, 0f)
-                containerGlass.setFingertipIllumination(event.x, event.y, 0f)
-                SpringAnimatorHelper.broadcastNeighborLightBleed(this, event.x, event.y, active = false)
-                animateCapsuleScale(1f, 1f, bouncy = !isCancel && hasDragged)
-                moveCapsuleToSlot(target, animate = true)
-                val commitIdx = dwellController.onTouchUp(target, isCancel)
-                if (commitIdx != null) {
-                    onSlotSelected?.invoke(commitIdx)
-                }
-                return true
             }
         }
         return super.onTouchEvent(event)
     }
 
+    private fun finishScrubInteraction(x: Float, y: Float, isCancel: Boolean): Boolean {
+        isPressedScrub = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        val releaseVx = lastVelocityPxPerSec
+        lastVelocityPxPerSec = 0f
+        mainHandler.removeCallbacks(dwellRunnable)
+        parent?.requestDisallowInterceptTouchEvent(false)
+        val prevSelected = selectedIndex
+        val target = if (isCancel) {
+            selectedIndex
+        } else if (hasDragged) {
+            val vxPxPerMs = releaseVx / 1000f
+            val baseNearest = ScrubMath.nearestSlotIndex(capsuleCenterX, slotCenters)
+            if (abs(vxPxPerMs) > FLICK_VELOCITY_PX_PER_MS && baseNearest == prevSelected) {
+                val projectedX = capsuleCenterX + ((releaseVx / 1000f) * 0.998f) / (1f - 0.998f) * 0.25f
+                val projectedIdx = ScrubMath.nearestSlotIndex(projectedX, slotCenters)
+                if (projectedIdx != prevSelected) {
+                    projectedIdx
+                } else {
+                    (prevSelected + if (vxPxPerMs > 0f) 1 else -1).coerceIn(0, slotCenters.lastIndex)
+                }
+            } else {
+                baseNearest
+            }
+        } else {
+            ScrubMath.nearestSlotIndex(x, slotCenters)
+        }
+        selectedIndex = target
+        previewIndex = target
+        indicatorGlass.setTintProfile(
+            baseFraction = if (neutralLensMode) 0.22f else 0.28f,
+            accentFraction = if (neutralLensMode) 0.10f else 0.42f,
+            preferAccentGlow = !neutralLensMode
+        )
+        indicatorGlass.setMotionState(0f, touchActive = false)
+        indicatorGlass.setGelDeformation(1f, 1f)
+        indicatorGlass.setFingertipIllumination(x, y, 0f)
+        containerGlass.setFingertipIllumination(x, y, 0f)
+        SpringAnimatorHelper.broadcastNeighborLightBleed(this, x, y, active = false)
+        animateCapsuleScale(1f, 1f, bouncy = !isCancel && hasDragged)
+        moveCapsuleToSlot(target, animate = true, initialVelocityPxPerSec = if (isCancel) 0f else releaseVx)
+        val commitIdx = dwellController.onTouchUp(target, isCancel)
+        if (!isCancel && target != prevSelected) {
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+        if (commitIdx != null) {
+            onSlotSelected?.invoke(commitIdx)
+        }
+        return true
+    }
+
     fun cancelActiveInteractions() {
         mainHandler.removeCallbacks(dwellRunnable)
         isPressedScrub = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        lastVelocityPxPerSec = 0f
         hasDragged = false
         SpringAnimatorHelper.cancelSpring(this)
         indicatorGlass.setMotionState(0f, touchActive = false)
@@ -572,7 +646,7 @@ class InteractiveGlassScrubView(
         return (count - 1).toFloat()
     }
 
-    private fun moveCapsuleToSlot(index: Int, animate: Boolean) {
+    private fun moveCapsuleToSlot(index: Int, animate: Boolean, initialVelocityPxPerSec: Float = 0f) {
         if (index !in slotCenters.indices) return
         val targetX = slotCenters[index]
         val targetW = slotWidths[index]
@@ -595,6 +669,7 @@ class InteractiveGlassScrubView(
             dampingRatio = profile.dampingRatio,
             valueThreshold = 0.25f,
             channel = CHANNEL_CENTER,
+            initialVelocity = initialVelocityPxPerSec.coerceIn(-2400f, 2400f),
             onUpdate = { x ->
                 capsuleCenterX = x
                 invalidate()
@@ -650,6 +725,7 @@ class InteractiveGlassScrubView(
     private companion object {
         const val PRESS_SCALE_X = 1.06f
         const val PRESS_SCALE_Y = 1.06f
+        const val FLICK_VELOCITY_PX_PER_MS = 0.11f
         const val CHANNEL_CENTER = 10
         const val CHANNEL_WIDTH = 11
         const val CHANNEL_SCALE_X = 12
