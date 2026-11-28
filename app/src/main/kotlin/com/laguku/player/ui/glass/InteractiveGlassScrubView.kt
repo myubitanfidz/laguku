@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
@@ -87,6 +88,48 @@ class InteractiveGlassScrubView(
         }
 
         fun shouldApplyPlaybackParamsImmediately(isPlaying: Boolean): Boolean = isPlaying
+    }
+
+    object PartialMaskClipMath {
+        data class CapsuleRect(
+            val left: Float,
+            val top: Float,
+            val right: Float,
+            val bottom: Float,
+            val cornerRadius: Float
+        )
+
+        fun computeCapsuleRect(
+            centerX: Float,
+            capsuleWidth: Float,
+            scaleX: Float,
+            scaleY: Float,
+            viewHeight: Int,
+            verticalPaddingPx: Int
+        ): CapsuleRect {
+            val halfW = (capsuleWidth * scaleX * 0.5f).coerceAtLeast(1f)
+            val baseHalfH = ((viewHeight - verticalPaddingPx * 2) * 0.5f).coerceAtLeast(4f)
+            val halfH = (baseHalfH * scaleY).coerceAtLeast(1f)
+            val cy = viewHeight * 0.5f
+            val left = centerX - halfW
+            val top = cy - halfH
+            val right = centerX + halfW
+            val bottom = cy + halfH
+            val radius = minOf(right - left, bottom - top) * 0.5f
+            return CapsuleRect(left, top, right, bottom, radius)
+        }
+
+        fun computeSlotOverlapFraction(
+            slotLeft: Float,
+            slotRight: Float,
+            lensLeft: Float,
+            lensRight: Float
+        ): Float {
+            val width = slotRight - slotLeft
+            if (width <= 0f) return 0f
+            val overlap = (minOf(slotRight, lensRight) - maxOf(slotLeft, lensLeft)).coerceAtLeast(0f)
+            return (overlap / width).coerceIn(0f, 1f)
+        }
     }
 
     object ScrubMath {
@@ -211,6 +254,17 @@ class InteractiveGlassScrubView(
         orientation = LinearLayout.HORIZONTAL
         setPadding(horizontalPaddingPx, verticalPaddingPx, horizontalPaddingPx, verticalPaddingPx)
     }
+    private val accentSlotsRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setPadding(horizontalPaddingPx, verticalPaddingPx, horizontalPaddingPx, verticalPaddingPx)
+        isClickable = false
+        isFocusable = false
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        visibility = GONE
+    }
+    private var hasDualMaskLayers: Boolean = false
+    private val lensClipPath = Path()
+    private val lensClipRect = RectF()
 
     private var slotCenters = FloatArray(0)
     private var slotWidths = FloatArray(0)
@@ -270,6 +324,7 @@ class InteractiveGlassScrubView(
         containerGlass.setTintProfile(baseFraction = 0.64f, accentFraction = 0.06f, preferAccentGlow = false)
         indicatorGlass.setTintProfile(baseFraction = 0.28f, accentFraction = 0.42f, preferAccentGlow = true)
         addView(slotsRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(accentSlotsRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
     fun setNeutralLensMode(neutral: Boolean) {
@@ -285,6 +340,9 @@ class InteractiveGlassScrubView(
     }
 
     fun setSlots(views: List<View>) {
+        hasDualMaskLayers = false
+        accentSlotsRow.removeAllViews()
+        accentSlotsRow.visibility = GONE
         slotsRow.removeAllViews()
         slotCenters = FloatArray(views.size)
         slotWidths = FloatArray(views.size)
@@ -292,6 +350,28 @@ class InteractiveGlassScrubView(
             slotsRow.addView(v, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         }
         selectedIndex = selectedIndex.coerceIn(0, (views.size - 1).coerceAtLeast(0))
+        previewIndex = selectedIndex
+        indicatorInitialized = false
+        requestLayout()
+    }
+
+    /**
+     * Enables pixel-accurate partial color masking: [baseViews] render neutral outside the
+     * sliding lens pill while [accentViews] render accent-colored strictly inside the lens path.
+     */
+    fun setSlotPairs(baseViews: List<View>, accentViews: List<View>) {
+        val count = minOf(baseViews.size, accentViews.size)
+        slotsRow.removeAllViews()
+        accentSlotsRow.removeAllViews()
+        slotCenters = FloatArray(count)
+        slotWidths = FloatArray(count)
+        for (i in 0 until count) {
+            slotsRow.addView(baseViews[i], LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            accentSlotsRow.addView(accentViews[i], LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        }
+        hasDualMaskLayers = count > 0
+        accentSlotsRow.visibility = if (hasDualMaskLayers) VISIBLE else GONE
+        selectedIndex = selectedIndex.coerceIn(0, (count - 1).coerceAtLeast(0))
         previewIndex = selectedIndex
         indicatorInitialized = false
         requestLayout()
@@ -399,19 +479,26 @@ class InteractiveGlassScrubView(
     }
 
     override fun dispatchDraw(canvas: Canvas) {
-        if (slotCenters.isNotEmpty() && capsuleWidth > 0f && height > 0) {
-            val halfW = capsuleWidth * capsuleScaleX * 0.5f
+        val hasLens = slotCenters.isNotEmpty() && capsuleWidth > 0f && height > 0
+        if (hasLens) {
+            val halfW = (capsuleWidth * capsuleScaleX * 0.5f).coerceAtLeast(1f)
             val baseHalfH = ((height - verticalPaddingPx * 2) * 0.5f).coerceAtLeast(4f)
-            val halfH = baseHalfH * capsuleScaleY
+            val halfH = (baseHalfH * capsuleScaleY).coerceAtLeast(1f)
             val cy = height * 0.5f
-            indicatorBounds.set(
-                (capsuleCenterX - halfW).roundToInt(),
-                (cy - halfH).roundToInt(),
-                (capsuleCenterX + halfW).roundToInt(),
-                (cy + halfH).roundToInt()
-            )
+            val l = capsuleCenterX - halfW
+            val t = cy - halfH
+            val r = capsuleCenterX + halfW
+            val b = cy + halfH
+            indicatorBounds.set(l.roundToInt(), t.roundToInt(), r.roundToInt(), b.roundToInt())
             indicatorGlass.bounds = indicatorBounds
             indicatorGlass.draw(canvas)
+
+            if (hasDualMaskLayers) {
+                lensClipRect.set(l, t, r, b)
+                val pillRadius = minOf(r - l, b - t) * 0.5f
+                lensClipPath.rewind()
+                lensClipPath.addRoundRect(lensClipRect, pillRadius, pillRadius, Path.Direction.CW)
+            }
         }
         if (abStartFraction >= 0f && width > horizontalPaddingPx * 2 && height > verticalPaddingPx * 2) {
             val trackLeft = horizontalPaddingPx.toFloat()
@@ -430,7 +517,22 @@ class InteractiveGlassScrubView(
             abMarkerRect.set(ax - markerHalfW, topY, ax + markerHalfW, bottomY)
             canvas.drawRoundRect(abMarkerRect, markerHalfW, markerHalfW, abMarkerPaint)
         }
-        super.dispatchDraw(canvas)
+        if (hasDualMaskLayers && hasLens) {
+            val drawingTime = drawingTime
+            // Outside sliding lens: neutral icons/labels
+            val outsideSave = canvas.save()
+            canvas.clipOutPath(lensClipPath)
+            drawChild(canvas, slotsRow, drawingTime)
+            canvas.restoreToCount(outsideSave)
+
+            // Inside sliding lens: pixel-accurate accent icons/labels
+            val insideSave = canvas.save()
+            canvas.clipPath(lensClipPath)
+            drawChild(canvas, accentSlotsRow, drawingTime)
+            canvas.restoreToCount(insideSave)
+        } else {
+            super.dispatchDraw(canvas)
+        }
     }
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
@@ -723,8 +825,6 @@ class InteractiveGlassScrubView(
     }
 
     private companion object {
-        const val PRESS_SCALE_X = 1.06f
-        const val PRESS_SCALE_Y = 1.06f
         const val FLICK_VELOCITY_PX_PER_MS = 0.11f
         const val CHANNEL_CENTER = 10
         const val CHANNEL_WIDTH = 11

@@ -44,6 +44,7 @@ object SpringAnimatorHelper {
     val SPRING_SNAPPY = springFromResponse(responseMs = 240f, dampingFraction = 0.82f)
     val SPRING_SMOOTH = springFromResponse(responseMs = 340f, dampingFraction = 0.88f)
     val SPRING_BOUNCY = springFromResponse(responseMs = 420f, dampingFraction = 0.68f)
+    val SPRING_FINGERTIP_DECAY = springFromResponse(responseMs = 480f, dampingFraction = 0.92f)
     val SPRING_REDUCED_MOTION = SpringProfile(stiffness = 1600f, dampingRatio = 1.0f)
 
     val SPRING_FLUID_SCROLL = SpringProfile(stiffness = 145f, dampingRatio = 0.94f)
@@ -51,11 +52,18 @@ object SpringAnimatorHelper {
     val SPRING_MORPH_SHEET = SpringProfile(stiffness = 320f, dampingRatio = 0.86f)
 
     object GelPhysicsMath {
+        const val MAGNETIC_PULL_ENABLED = false
         const val ACTIVE_LIFT_SCALE = 1.06f
         const val PRESS_COMPRESSION_SCALE = 0.94f
         const val VELOCITY_STRETCH_SENSITIVITY = 0.00035f
         const val MAX_VELOCITY_STRETCH = 1.24f
         const val NEIGHBOR_BLEED_RADIUS_RATIO = 1.4f
+
+        fun computeViscousSmin(a: Float, b: Float, k: Float): Float {
+            if (k <= 0.0001f) return minOf(a, b)
+            val h = maxOf(k - abs(a - b), 0f) / k
+            return minOf(a, b) - h * h * k * 0.25f
+        }
 
         fun computeConstantVolumeStretch(
             velocityPxPerSec: Float,

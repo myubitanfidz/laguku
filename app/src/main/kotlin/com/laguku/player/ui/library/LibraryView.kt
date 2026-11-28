@@ -248,6 +248,7 @@ class LibraryView(
     private val searchCapsuleBtn = ImageButton(context)
     private val searchCapsuleGlass = LiquidGlassDrawable(context, 28f, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
     private val tabViews = ArrayList<TabItemView>(5)
+    private val accentTabViews = ArrayList<TabItemView>(5)
     private var isNavBarCompact: Boolean = false
 
     private val navSampleDim = LiquidGlassDrawable.TabBackdropSamplerMath.clampSampleDimension(
@@ -945,12 +946,13 @@ class LibraryView(
             setPadding(dp(10), dp(8), dp(8), dp(8))
         }
 
+        val miniCoverRadiusPx = LiquidGlassDrawable.ConcentricShapeMath.computeInnerRadius(22f, 10f) * density
         miniCoverCard.apply {
             background = null
             elevation = 0f
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, 10f * density)
+                    outline.setRoundRect(0, 0, view.width, view.height, miniCoverRadiusPx)
                 }
             }
             clipToOutline = true
@@ -1061,25 +1063,26 @@ class LibraryView(
         )
 
         tabViews.clear()
+        accentTabViews.clear()
         for ((tab, titleRes, iconRes) in tabsSpec) {
-            tabViews.add(TabItemView(context, tab, context.getString(titleRes), iconRes))
+            val label = context.getString(titleRes)
+            val baseTab = TabItemView(context, tab, label, iconRes, interactive = false).apply {
+                setSelectedState(false, palette)
+            }
+            val accentTab = TabItemView(context, tab, label, iconRes, interactive = false).apply {
+                setSelectedState(true, palette)
+            }
+            tabViews.add(baseTab)
+            accentTabViews.add(accentTab)
         }
         bottomScrubBar.foreground = null
         bottomScrubBar.setNeutralLensMode(true)
-        bottomScrubBar.setSlots(tabViews)
-        bottomScrubBar.onSlotPreviewChanged = { idx ->
-            for (i in 0 until tabViews.size) {
-                tabViews[i].setSelectedState(i == idx, palette)
-            }
-        }
+        bottomScrubBar.setSlotPairs(tabViews, accentTabViews)
+        bottomScrubBar.onSlotPreviewChanged = null
         bottomScrubBar.onSlotSelected = { idx ->
             val tab = tabViews.getOrNull(idx)?.tab
             if (tab != null && tab != activeTab) {
                 selectTab(tab, updateScrub = false)
-            } else {
-                for (item in tabViews) {
-                    item.setSelectedState(item.tab == activeTab, palette)
-                }
             }
         }
     }
@@ -1115,9 +1118,6 @@ class LibraryView(
         drillDownTitle = null
         drillDownTracks = null
         setNavBarCompact(false)
-        for (item in tabViews) {
-            item.setSelectedState(item.tab == tab, palette)
-        }
         if (updateScrub) {
             val idx = tabViews.indexOfFirst { it.tab == tab }
             if (idx >= 0) {
@@ -1471,7 +1471,10 @@ class LibraryView(
         miniProgressBar.setAccentColor(newPalette.accentGlow)
         bottomScrubBar.setPalette(newPalette)
         for (item in tabViews) {
-            item.setSelectedState(item.tab == activeTab, newPalette)
+            item.setSelectedState(false, newPalette)
+        }
+        for (item in accentTabViews) {
+            item.setSelectedState(true, newPalette)
         }
         listAdapter.updatePalette(newPalette, dualColors.pureLiquidTint)
     }
@@ -1484,7 +1487,8 @@ class LibraryView(
         context: Context,
         val tab: Tab,
         label: String,
-        iconRes: Int
+        iconRes: Int,
+        interactive: Boolean = true
     ) : LinearLayout(context) {
 
         private val density = resources.displayMetrics.density
@@ -1511,7 +1515,9 @@ class LibraryView(
             addView(labelView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                 topMargin = (2 * density).toInt()
             })
-            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
+            if (interactive) {
+                LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
+            }
         }
 
         fun setSelectedState(selected: Boolean, palette: CoverPalette) {

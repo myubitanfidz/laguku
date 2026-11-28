@@ -301,12 +301,21 @@ class LibraryUtilitiesSheetView(
     }
 
     private fun addSectionTitle(label: String) {
+        if (bodyContainer.childCount > 0) {
+            val h = (0.5f * density).toInt().coerceAtLeast(1)
+            bodyContainer.addView(View(context).apply {
+                setBackgroundColor(LiquidGlassDrawable.LayerTokens.DARK_HAIRLINE)
+            }, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, h).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(4)
+            })
+        }
         bodyContainer.addView(TextView(context).apply {
             text = label
             setTextColor(palette.accentGlow)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setPadding(0, dp(8), 0, dp(6))
+            setPadding(0, dp(6), 0, dp(6))
         })
     }
 

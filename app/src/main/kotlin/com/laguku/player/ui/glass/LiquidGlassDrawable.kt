@@ -99,8 +99,42 @@ class LiquidGlassDrawable(
     data class AccessibilityFlags(
         val reduceTransparency: Boolean = false,
         val increaseContrast: Boolean = false,
-        val reduceMotion: Boolean = false
+        val reduceMotion: Boolean = false,
+        val reduceBrightEffects: Boolean = false
     )
+
+    object GlassTokens {
+        const val DEFAULT_GLASS_DENSITY = 0.50f
+        const val MIN_GLASS_DENSITY = 0.08f
+        const val MAX_GLASS_DENSITY = 0.85f
+        const val DEFAULT_RIM_INTENSITY = 1.0f
+        const val REDUCE_BRIGHT_EFFECTS_RIM_INTENSITY = 0.35f
+        const val FINGERTIP_PEAK_ALPHA_DARK = 0.32f
+        const val FINGERTIP_PEAK_ALPHA_LIGHT = 0.55f
+        const val FINGERTIP_DECAY_MS = 480f
+
+        fun resolveEffectiveRimIntensity(
+            requestedIntensity: Float,
+            accessibility: AccessibilityFlags = AccessibilityFlags()
+        ): Float {
+            val clamped = requestedIntensity.coerceIn(0f, 1f)
+            return if (accessibility.reduceBrightEffects) {
+                minOf(clamped, REDUCE_BRIGHT_EFFECTS_RIM_INTENSITY)
+            } else {
+                clamped
+            }
+        }
+
+        fun densityToTransparencyLevel(glassDensity: Float): Float {
+            val d = glassDensity.coerceIn(MIN_GLASS_DENSITY, MAX_GLASS_DENSITY)
+            return ((d - MIN_GLASS_DENSITY) / (MAX_GLASS_DENSITY - MIN_GLASS_DENSITY)).coerceIn(0f, 1f)
+        }
+    }
+
+    object ConcentricShapeMath {
+        fun computeInnerRadius(outerRadiusDp: Float, paddingDp: Float): Float =
+            (outerRadiusDp - paddingDp).coerceAtLeast(0f)
+    }
 
     object LayerTokens {
         const val LIGHT_PAGE_GROUND: Int = 0xFFF2F2F7.toInt()
@@ -348,9 +382,10 @@ class LiquidGlassDrawable(
 
         fun computeRimLightAlphas(
             isLightPolarity: Boolean,
-            materialization: Float = 1f
+            materialization: Float = 1f,
+            rimIntensity: Float = GlassTokens.DEFAULT_RIM_INTENSITY
         ): Triple<Float, Float, Float> {
-            val mat = materialization.coerceIn(0f, 1f)
+            val mat = materialization.coerceIn(0f, 1f) * rimIntensity.coerceIn(0f, 1f)
             return if (isLightPolarity) {
                 Triple(0.90f * mat, 0.16f * mat, 0.55f * mat)
             } else {
@@ -450,6 +485,8 @@ class LiquidGlassDrawable(
     private var surfaceScale: GlassSurfaceScale = GlassSurfaceScale.SMALL
     private var glassVariant: GlassVariant = GlassVariant.REGULAR
     private var transparencyLevel: Float = 0.5f
+    private var glassDensity: Float = GlassTokens.DEFAULT_GLASS_DENSITY
+    private var rimIntensity: Float = GlassTokens.DEFAULT_RIM_INTENSITY
     private var accessibilityFlags: AccessibilityFlags = AccessibilityFlags()
     private val defaultRimWidthPx: Float = rimWidthPx.coerceAtLeast(1f)
 
@@ -604,10 +641,35 @@ class LiquidGlassDrawable(
         val clamped = level.coerceIn(0f, 1f)
         if (abs(transparencyLevel - clamped) < 0.005f) return
         transparencyLevel = clamped
+        glassDensity = GlassTokens.MIN_GLASS_DENSITY +
+            (GlassTokens.MAX_GLASS_DENSITY - GlassTokens.MIN_GLASS_DENSITY) * clamped
         applyPaletteColors()
         rebuildShaders(bounds)
         invalidateSelf()
     }
+
+    fun setGlassDensity(densityValue: Float) {
+        val clamped = densityValue.coerceIn(GlassTokens.MIN_GLASS_DENSITY, GlassTokens.MAX_GLASS_DENSITY)
+        if (abs(glassDensity - clamped) < 0.004f) return
+        glassDensity = clamped
+        transparencyLevel = GlassTokens.densityToTransparencyLevel(clamped)
+        applyPaletteColors()
+        rebuildShaders(bounds)
+        invalidateSelf()
+    }
+
+    fun getGlassDensity(): Float = glassDensity
+
+    fun setRimIntensity(intensity: Float) {
+        val clamped = intensity.coerceIn(0f, 1f)
+        if (abs(rimIntensity - clamped) < 0.004f) return
+        rimIntensity = clamped
+        applyPaletteColors()
+        rebuildShaders(bounds)
+        invalidateSelf()
+    }
+
+    fun getRimIntensity(): Float = GlassTokens.resolveEffectiveRimIntensity(rimIntensity, accessibilityFlags)
 
     fun setAccessibilityFlags(flags: AccessibilityFlags) {
         if (accessibilityFlags == flags) return
@@ -664,7 +726,8 @@ class LiquidGlassDrawable(
                 dispersion = 0.04f,
                 accentColor = resolveEffectiveAgslTintColor(),
                 lightPolarity = if (nextLight) 1f else 0f,
-                pressFactor = PressOpticsMath.computeBezelPressFlex(pressFraction)
+                pressFactor = PressOpticsMath.computeBezelPressFlex(pressFraction),
+                rimIntensity = GlassTokens.resolveEffectiveRimIntensity(rimIntensity, accessibilityFlags)
             )
         }
         invalidateSelf()
@@ -704,16 +767,23 @@ class LiquidGlassDrawable(
 
     fun getTouchY(): Float = touchY
 
-    fun setPressState(fraction: Float, x: Float = touchX, y: Float = touchY) {
+    fun setPressState(
+        fraction: Float,
+        x: Float = touchX,
+        y: Float = touchY,
+        syncIllumination: Boolean = true
+    ) {
         val clamped = fraction.coerceIn(0f, 1f)
         if (abs(pressFraction - clamped) < 0.004f && abs(touchX - x) < 1f && abs(touchY - y) < 1f) return
         pressFraction = clamped
         touchX = x
         touchY = y
-        illuminationX = x
-        illuminationY = y
-        illuminationIntensity = if (accessibilityFlags.reduceMotion || accessibilityFlags.increaseContrast) 0f else clamped
-        updateIlluminationMatrices()
+        if (syncIllumination) {
+            illuminationX = x
+            illuminationY = y
+            illuminationIntensity = if (accessibilityFlags.reduceMotion || accessibilityFlags.increaseContrast) 0f else clamped
+            updateIlluminationMatrices()
+        }
         syncPressPaints()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             agslBezelHelper?.setPressFactor(PressOpticsMath.computeBezelPressFlex(clamped))
@@ -721,11 +791,13 @@ class LiquidGlassDrawable(
         invalidateSelf()
     }
 
+    fun getFingertipIlluminationIntensity(): Float = illuminationIntensity
+
     fun setPressTouchPosition(x: Float, y: Float) {
         if (abs(touchX - x) < 1f && abs(touchY - y) < 1f) return
         touchX = x
         touchY = y
-        if (pressFraction > 0.005f) {
+        if (pressFraction > 0.005f || illuminationIntensity > 0.005f) {
             illuminationX = x
             illuminationY = y
             updateIlluminationMatrices()
@@ -735,12 +807,13 @@ class LiquidGlassDrawable(
 
     private fun syncPressPaints() {
         val mat = materializationProgress.coerceIn(0f, 1f)
+        val effRim = GlassTokens.resolveEffectiveRimIntensity(rimIntensity, accessibilityFlags)
         val combinedSpecular = (specularIntensity + PressOpticsMath.computeSpecularBoost(pressFraction)).coerceIn(0f, 1f)
-        specularPaint.alpha = (drawableAlpha * combinedSpecular * mat).roundToInt().coerceIn(0, 255)
+        specularPaint.alpha = (drawableAlpha * combinedSpecular * mat * effRim).roundToInt().coerceIn(0, 255)
         pressRimPaint.alpha = if (accessibilityFlags.increaseContrast) {
             0
         } else {
-            (drawableAlpha * PressOpticsMath.computeRimAlphaBoost(pressFraction) * mat).roundToInt().coerceIn(0, 255)
+            (drawableAlpha * PressOpticsMath.computeRimAlphaBoost(pressFraction) * mat * effRim).roundToInt().coerceIn(0, 255)
         }
     }
 
@@ -1057,12 +1130,13 @@ class LiquidGlassDrawable(
         )
 
         val isLightPolarity = BezelOpticsMath.resolvePolarityIsLight(surfaceScale, backdropLuminance, defaultLightMode)
+        val effRim = GlassTokens.resolveEffectiveRimIntensity(rimIntensity, accessibilityFlags)
         if (accessibilityFlags.increaseContrast) {
             rimPaint.shader = null
             rimPaint.color = LayerTokens.HIGH_CONTRAST_DARK_BORDER
         } else {
             val contrastFactor = SpringAnimatorHelper.AmoledTransitionMath.computeRimContrastFactor(amoledProgress)
-            val (ul, mid, lr) = BezelOpticsMath.computeRimLightAlphas(isLightPolarity, mat)
+            val (ul, mid, lr) = BezelOpticsMath.computeRimLightAlphas(isLightPolarity, mat, effRim)
             val ulByte = (ul * 255f * contrastFactor * rimScale).roundToInt().coerceIn(0, 255)
             val midByte = (mid * 255f * rimScale).roundToInt().coerceIn(0, 255)
             val lrByte = (lr * 255f * (1f + 0.35f * amoledProgress) * rimScale).roundToInt().coerceIn(0, 255)
@@ -1107,7 +1181,8 @@ class LiquidGlassDrawable(
                 dispersion = 0.04f,
                 accentColor = resolveEffectiveAgslTintColor(),
                 lightPolarity = if (isLightPolarity) 1f else 0f,
-                pressFactor = PressOpticsMath.computeBezelPressFlex(pressFraction)
+                pressFactor = PressOpticsMath.computeBezelPressFlex(pressFraction),
+                rimIntensity = effRim
             )
         } else {
             bezelLensingPaint.shader = null
@@ -1145,7 +1220,8 @@ class LiquidGlassDrawable(
             dispersion: Float,
             accentColor: Int,
             lightPolarity: Float,
-            pressFactor: Float
+            pressFactor: Float,
+            rimIntensity: Float = GlassTokens.DEFAULT_RIM_INTENSITY
         ): RuntimeShader {
             shader.setFloatUniform("uResolution", width.coerceAtLeast(1f), height.coerceAtLeast(1f))
             shader.setFloatUniform("uCornerRadius", cornerRadius.coerceAtLeast(0f))
@@ -1161,6 +1237,7 @@ class LiquidGlassDrawable(
             )
             shader.setFloatUniform("uLightPolarity", lightPolarity)
             shader.setFloatUniform("uPressFactor", pressFactor.coerceIn(0f, 1f))
+            shader.setFloatUniform("uRimIntensity", rimIntensity.coerceIn(0f, 1f))
             return shader
         }
 
@@ -1174,6 +1251,7 @@ class LiquidGlassDrawable(
                 uniform float4 uTintColor;
                 uniform float uLightPolarity;
                 uniform float uPressFactor;
+                uniform float uRimIntensity;
 
                 half4 main(float2 fragCoord) {
                     float2 halfSize = uResolution * 0.5;
@@ -1202,7 +1280,7 @@ class LiquidGlassDrawable(
                     float gBand = m;
                     float bBand = clamp(m * (1.0 - effDisp), 0.0, 1.0);
 
-                    float baseIntensity = mix(0.24, 0.36, uLightPolarity) * (1.0 + 0.35 * uPressFactor) * uMaterialization;
+                    float baseIntensity = mix(0.24, 0.36, uLightPolarity) * (1.0 + 0.35 * uPressFactor) * uMaterialization * uRimIntensity;
                     float3 prism = float3(
                         mix(uTintColor.r, 1.0, 0.68) * rBand,
                         mix(uTintColor.g, 1.0, 0.72) * gBand,

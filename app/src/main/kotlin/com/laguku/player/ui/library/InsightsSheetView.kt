@@ -136,7 +136,8 @@ class InsightsSheetView(
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                setColor(LiquidGlassDrawable.LayerTokens.nestedCardColor(isDarkMode = true))
+                setColor(0x18FFFFFF)
+                setStroke((0.5f * density).toInt().coerceAtLeast(1), LiquidGlassDrawable.LayerTokens.DARK_HAIRLINE)
                 cornerRadius = 14f * density
             }
             setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -153,6 +154,7 @@ class InsightsSheetView(
             text = secondary
             setTextColor(0xA3FFFFFF.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            fontFeatureSettings = "tnum"
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         })

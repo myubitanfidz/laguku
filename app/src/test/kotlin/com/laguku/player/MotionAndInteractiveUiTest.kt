@@ -1156,4 +1156,156 @@ class MotionAndInteractiveUiTest {
             )
         }
     }
+
+    @Test
+    fun partialColorMasking_computesExactSubPixelOverlapAndUsesZeroAllocClipPaths() {
+        // Capsule centered at 120px, width 100px -> covers [70, 170]
+        val bounds = InteractiveGlassScrubView.PartialMaskClipMath.computeCapsuleRect(
+            centerX = 120f,
+            capsuleWidth = 100f,
+            scaleX = 1f,
+            scaleY = 1f,
+            viewHeight = 60,
+            verticalPaddingPx = 5
+        )
+        assertEquals(70f, bounds.left, 0.01f)
+        assertEquals(170f, bounds.right, 0.01f)
+        assertEquals(5f, bounds.top, 0.01f)
+        assertEquals(55f, bounds.bottom, 0.01f)
+        assertEquals(25f, bounds.cornerRadius, 0.01f)
+
+        // Slot 0 [20, 120] is 50% covered by lens [70, 170], Slot 1 [120, 220] is 50% covered, Slot 2 [220, 320] is 0%
+        assertEquals(
+            0.5f,
+            InteractiveGlassScrubView.PartialMaskClipMath.computeSlotOverlapFraction(20f, 120f, bounds.left, bounds.right),
+            0.001f
+        )
+        assertEquals(
+            0.5f,
+            InteractiveGlassScrubView.PartialMaskClipMath.computeSlotOverlapFraction(120f, 220f, bounds.left, bounds.right),
+            0.001f
+        )
+        assertEquals(
+            0f,
+            InteractiveGlassScrubView.PartialMaskClipMath.computeSlotOverlapFraction(220f, 320f, bounds.left, bounds.right),
+            0.001f
+        )
+
+        val scrubSrc = File("src/main/kotlin/com/laguku/player/ui/glass/InteractiveGlassScrubView.kt").readText()
+        assertTrue(scrubSrc.contains("clipOutPath(lensClipPath)"))
+        assertTrue(scrubSrc.contains("clipPath(lensClipPath)"))
+        assertTrue(scrubSrc.contains("fun setSlotPairs("))
+
+        val lvSrc = File("src/main/kotlin/com/laguku/player/ui/library/LibraryView.kt").readText()
+        val npSrc = File("src/main/kotlin/com/laguku/player/ui/player/NowPlayingView.kt").readText()
+        assertTrue(lvSrc.contains("bottomScrubBar.setSlotPairs("))
+        assertTrue(npSrc.contains("modeScrubPill.setSlotPairs("))
+    }
+
+    @Test
+    fun asymmetricPopoverMorph_isFasterOutFadesContentEarlyAndEnforcesNoGlassOnGlass() {
+        assertEquals(0.92f, NowPlayingView.UtilityPopoverSpec.INITIAL_SCALE, 0.001f)
+        assertEquals(1.22f, NowPlayingView.UtilityPopoverSpec.OUT_SPEED_MULTIPLIER, 0.001f)
+        assertEquals(0.30f, NowPlayingView.UtilityPopoverSpec.IN_TRIGGER_FADE_WINDOW, 0.001f)
+        assertEquals(0.35f, NowPlayingView.UtilityPopoverSpec.OUT_CONTENT_FADE_WINDOW, 0.001f)
+        assertFalse(NowPlayingView.UtilityPopoverSpec.USES_INNER_GLASS)
+
+        val inSpring = SpringAnimatorHelper.SPRING_SMOOTH
+        val outSpring = NowPlayingView.UtilityPopoverSpec.computeOutSpringProfile()
+        assertTrue("OUT spring must be faster (higher stiffness) than IN", outSpring.stiffness > inSpring.stiffness * 1.4f)
+
+        // IN trigger icon fades out within first 30%
+        assertEquals(1f, NowPlayingView.UtilityPopoverSpec.computeInTriggerIconAlpha(0f), 0.001f)
+        assertEquals(0.5f, NowPlayingView.UtilityPopoverSpec.computeInTriggerIconAlpha(0.15f), 0.01f)
+        assertEquals(0f, NowPlayingView.UtilityPopoverSpec.computeInTriggerIconAlpha(0.30f), 0.001f)
+
+        // OUT inner content fades completely out within first 35% so text never clips shrinking glass edge
+        assertEquals(1f, NowPlayingView.UtilityPopoverSpec.computeOutContentAlpha(0f), 0.001f)
+        assertTrue(NowPlayingView.UtilityPopoverSpec.computeOutContentAlpha(0.175f) in 0.45f..0.55f)
+        assertEquals(0f, NowPlayingView.UtilityPopoverSpec.computeOutContentAlpha(0.35f), 0.001f)
+        assertEquals(0f, NowPlayingView.UtilityPopoverSpec.computeOutContentAlpha(0.80f), 0.001f)
+
+        // Enforce No Glass-on-Glass & no opaque nestedCardColor inside single glass sheets
+        val sheetFiles = listOf(
+            "src/main/kotlin/com/laguku/player/ui/player/AudioLabSheetView.kt",
+            "src/main/kotlin/com/laguku/player/ui/library/LibraryUtilitiesSheetView.kt",
+            "src/main/kotlin/com/laguku/player/ui/library/InsightsSheetView.kt",
+            "src/main/kotlin/com/laguku/player/ui/player/TapToSyncSheetView.kt"
+        )
+        for (path in sheetFiles) {
+            val content = File(path).readText()
+            val glassCount = Regex("LiquidGlassDrawable\\(").findAll(content).count()
+            assertEquals("Expected single sheet glass surface in $path, found $glassCount", 1, glassCount)
+            assertFalse("Sheet $path must use vibrancy fills, not opaque nestedCardColor", content.contains("nestedCardColor("))
+        }
+    }
+
+    @Test
+    fun liquidGlassV120Tokens_supportDensityRimIntensityConcentricShapesAndNonMagneticGel() {
+        assertEquals(0.50f, LiquidGlassDrawable.GlassTokens.DEFAULT_GLASS_DENSITY, 0.001f)
+        assertEquals(0.08f, LiquidGlassDrawable.GlassTokens.MIN_GLASS_DENSITY, 0.001f)
+        assertEquals(0.85f, LiquidGlassDrawable.GlassTokens.MAX_GLASS_DENSITY, 0.001f)
+        assertEquals(1.0f, LiquidGlassDrawable.GlassTokens.DEFAULT_RIM_INTENSITY, 0.001f)
+        assertEquals(0.35f, LiquidGlassDrawable.GlassTokens.REDUCE_BRIGHT_EFFECTS_RIM_INTENSITY, 0.001f)
+
+        // Rim intensity scales rim highlight alphas proportionally (Reduce Bright Effects = 0.35)
+        val (fullUl, fullMid, fullLr) = LiquidGlassDrawable.BezelOpticsMath.computeRimLightAlphas(
+            isLightPolarity = false,
+            materialization = 1f,
+            rimIntensity = 1.0f
+        )
+        val (dimUl, dimMid, dimLr) = LiquidGlassDrawable.BezelOpticsMath.computeRimLightAlphas(
+            isLightPolarity = false,
+            materialization = 1f,
+            rimIntensity = LiquidGlassDrawable.GlassTokens.REDUCE_BRIGHT_EFFECTS_RIM_INTENSITY
+        )
+        assertEquals(fullUl * 0.35f, dimUl, 0.001f)
+        assertEquals(fullMid * 0.35f, dimMid, 0.001f)
+        assertEquals(fullLr * 0.35f, dimLr, 0.001f)
+
+        // Reduce Bright Effects accessibility flag resolves rim intensity <= 0.35
+        val normalFlags = LiquidGlassDrawable.AccessibilityFlags()
+        val dimFlags = LiquidGlassDrawable.AccessibilityFlags(reduceBrightEffects = true)
+        assertEquals(1.0f, LiquidGlassDrawable.GlassTokens.resolveEffectiveRimIntensity(1.0f, normalFlags), 0.001f)
+        assertEquals(0.35f, LiquidGlassDrawable.GlassTokens.resolveEffectiveRimIntensity(1.0f, dimFlags), 0.001f)
+
+        // Concentric shapes: r_inner = max(0, r_outer - padding)
+        assertEquals(12f, LiquidGlassDrawable.ConcentricShapeMath.computeInnerRadius(22f, 10f), 0.001f)
+        assertEquals(0f, LiquidGlassDrawable.ConcentricShapeMath.computeInnerRadius(12f, 16f), 0.001f)
+
+        // Non-magnetic gel & polynomial smooth-min (viscous separation) + 480ms fingertip glow decay
+        assertFalse(SpringAnimatorHelper.GelPhysicsMath.MAGNETIC_PULL_ENABLED)
+        val smin = SpringAnimatorHelper.GelPhysicsMath.computeViscousSmin(0.2f, 0.2f, 0.4f)
+        assertTrue("Viscous smooth-min must blend smoothly below min(a,b), got $smin", smin < 0.2f && smin >= 0.09f)
+        assertEquals(
+            0.2f,
+            SpringAnimatorHelper.GelPhysicsMath.computeViscousSmin(0.2f, 1.0f, 0.4f),
+            0.0001f
+        )
+        assertTrue(SpringAnimatorHelper.SPRING_FINGERTIP_DECAY.stiffness < SpringAnimatorHelper.SPRING_SMOOTH.stiffness)
+    }
+
+    @Test
+    fun worstCaseStressInputs_handleLongUnicodeDiacriticsRtlEmojiAndEdgeCountsSafely() {
+        val adversarialNames = listOf(
+            "01. Đặng Thị Ngọc Hân — Bartholomew-Montgomery-Smythe-Wetherington (Official Video)",
+            "王秀英 — 超長中文歌曲標題測試不破版",
+            "نور الهدى عبد الرحمن - أغنية عربية طويلة جداً",
+            "\uD83D\uDC69\uD83C\uDFFD\u200D\uD83D\uDCBB Priya — Song Title",
+            "A",
+            "",
+            "   "
+        )
+        for (raw in adversarialNames) {
+            val cleanTitle = SongDisplayFormatter.formatTitle(raw, "Artist", "Judul Tidak Diketahui")
+            val cleanArtist = SongDisplayFormatter.formatArtist(raw, "Artis Tidak Diketahui")
+            assertTrue("Title must never be blank for input '$raw'", cleanTitle.isNotBlank())
+            assertTrue("Artist must never be blank for input '$raw'", cleanArtist.isNotBlank())
+        }
+
+        // Single-slot / zero-slot scrub math must never divide by zero or throw
+        assertEquals(0, InteractiveGlassScrubView.ScrubMath.nearestSlotIndex(50f, FloatArray(0)))
+        assertEquals(0, InteractiveGlassScrubView.ScrubMath.nearestSlotIndex(50f, floatArrayOf(100f)))
+        assertEquals(0f, InteractiveGlassScrubView.PartialMaskClipMath.computeSlotOverlapFraction(0f, 0f, 10f, 50f), 0.001f)
+    }
 }

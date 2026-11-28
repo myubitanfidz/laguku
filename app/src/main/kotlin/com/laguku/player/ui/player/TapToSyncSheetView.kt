@@ -101,8 +101,10 @@ class TapToSyncSheetView(
     private val pasteContainer = LinearLayout(context)
     private val rawLyricsEdit = EditText(context)
     private val rawLyricsBg = GradientDrawable().apply {
-        setColor(LiquidGlassDrawable.LayerTokens.nestedCardColor(isDarkMode = true))
-        cornerRadius = 16f * resources.displayMetrics.density
+        val d = resources.displayMetrics.density
+        setColor(0x18FFFFFF)
+        setStroke((0.5f * d).toInt().coerceAtLeast(1), LiquidGlassDrawable.LayerTokens.DARK_HAIRLINE)
+        cornerRadius = 16f * d
     }
     private val startSyncBtn = TextView(context)
     private val startSyncBg = GradientDrawable().apply {
@@ -250,6 +252,7 @@ class TapToSyncSheetView(
         lastStampedTv.apply {
             setTextColor(0x75FFFFFF)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            fontFeatureSettings = "tnum"
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, dp(4), 0, dp(8))

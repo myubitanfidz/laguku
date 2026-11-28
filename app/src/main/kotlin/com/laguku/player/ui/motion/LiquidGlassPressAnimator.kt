@@ -33,6 +33,7 @@ object LiquidGlassPressAnimator {
     const val CHANNEL_PRESS_OPTICS = 32
     const val CHANNEL_PRESS_SCALE_Y = 33
     const val CHANNEL_PRESS_ALPHA = 34
+    const val CHANNEL_FINGERTIP_DECAY = 35
 
     /**
      * Pure JVM-testable state machine mirroring viscoelastic touch-driven compression & rebound.
@@ -182,7 +183,9 @@ object LiquidGlassPressAnimator {
             onUpdate = { sy -> view.scaleY = sy }
         )
         if (glass != null) {
+            SpringAnimatorHelper.cancelSpring(glass, CHANNEL_FINGERTIP_DECAY)
             glass.setPressTouchPosition(touchX, touchY)
+            glass.setFingertipIllumination(touchX, touchY, 1f)
             SpringAnimatorHelper.animateSpring(
                 key = glass,
                 start = glass.getPressFraction(),
@@ -190,7 +193,7 @@ object LiquidGlassPressAnimator {
                 stiffness = PRESS_STIFFNESS,
                 dampingRatio = PRESS_DAMPING_RATIO,
                 channel = CHANNEL_PRESS_OPTICS,
-                onUpdate = { f -> glass.setPressState(f) }
+                onUpdate = { f -> glass.setPressState(f, syncIllumination = false) }
             )
         }
         SpringAnimatorHelper.broadcastNeighborLightBleed(view, touchX, touchY, active = true)
@@ -209,6 +212,7 @@ object LiquidGlassPressAnimator {
             view.scaleY = 1f
             if (glass != null) {
                 SpringAnimatorHelper.cancelSpring(glass, CHANNEL_PRESS_OPTICS)
+                SpringAnimatorHelper.cancelSpring(glass, CHANNEL_FINGERTIP_DECAY)
                 glass.setPressState(0f, touchX, touchY)
             }
             SpringAnimatorHelper.broadcastNeighborLightBleed(view, touchX, touchY, active = false)
@@ -251,7 +255,17 @@ object LiquidGlassPressAnimator {
                 stiffness = RELEASE_STIFFNESS,
                 dampingRatio = RELEASE_DAMPING_RATIO,
                 channel = CHANNEL_PRESS_OPTICS,
-                onUpdate = { f -> glass.setPressState(f) }
+                onUpdate = { f -> glass.setPressState(f, syncIllumination = false) }
+            )
+            val decay = SpringAnimatorHelper.SPRING_FINGERTIP_DECAY
+            SpringAnimatorHelper.animateSpring(
+                key = glass,
+                start = glass.getFingertipIlluminationIntensity(),
+                target = 0f,
+                stiffness = decay.stiffness,
+                dampingRatio = decay.dampingRatio,
+                channel = CHANNEL_FINGERTIP_DECAY,
+                onUpdate = { glow -> glass.setFingertipIllumination(touchX, touchY, glow) }
             )
         }
         SpringAnimatorHelper.broadcastNeighborLightBleed(view, touchX, touchY, active = false)

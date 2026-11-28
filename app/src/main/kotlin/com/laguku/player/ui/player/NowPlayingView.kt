@@ -759,8 +759,29 @@ class NowPlayingView(
         const val INITIAL_SCALE = 0.92f
         const val SPRING_RESPONSE_MS = 340f
         const val SPRING_DAMPING_RATIO = 0.88f
+        const val OUT_SPEED_MULTIPLIER = 1.22f
+        const val IN_TRIGGER_FADE_WINDOW = 0.30f
+        const val OUT_CONTENT_FADE_WINDOW = 0.35f
         const val USES_INNER_GLASS = false
         val CONTROLS = listOf("AUDIO_LAB", "SLEEP_TIMER", "AMOLED_MODE", "AB_LOOP", "PLAYBACK_SPEED")
+
+        fun computeOutSpringProfile(): SpringAnimatorHelper.SpringProfile =
+            SpringAnimatorHelper.springFromResponse(
+                responseMs = SPRING_RESPONSE_MS / OUT_SPEED_MULTIPLIER,
+                dampingFraction = SPRING_DAMPING_RATIO
+            )
+
+        fun computeInTriggerIconAlpha(openProgress: Float): Float =
+            1f - (openProgress.coerceIn(0f, 1f) / IN_TRIGGER_FADE_WINDOW).coerceIn(0f, 1f)
+
+        fun computeInContentAlpha(openProgress: Float): Float =
+            ((openProgress.coerceIn(0f, 1f) - 0.15f) / 0.55f).coerceIn(0f, 1f)
+
+        fun computeOutContentAlpha(closeProgress: Float): Float =
+            1f - (closeProgress.coerceIn(0f, 1f) / OUT_CONTENT_FADE_WINDOW).coerceIn(0f, 1f)
+
+        fun computeTriggerMorphAlpha(openProgress: Float): Float =
+            1f - (openProgress.coerceIn(0f, 1f) / 0.25f).coerceIn(0f, 1f)
     }
 
     class UtilityMenuState {
@@ -1246,6 +1267,7 @@ class NowPlayingView(
     // Dock Row 4: Interactive 3-Mode Scrub Pill (Sampul / Disk / Lirik)
     private val modeScrubPill = InteractiveGlassScrubView(context, 20f)
     private val modeSlotViews = ArrayList<ModeSlotView>(3)
+    private val accentModeSlotViews = ArrayList<ModeSlotView>(3)
 
     // Top-Right Utility Trigger + Origin-Aware Inline Popover
     private val utilityTrigger = FrameLayout(context)
@@ -1256,6 +1278,7 @@ class NowPlayingView(
     private val utilityMenuState = UtilityMenuState()
     private val utilityPopoverScrim = FrameLayout(context)
     private val utilityPopoverCard = LinearLayout(context)
+    private val utilityPopoverContent = LinearLayout(context)
     private val utilityPopoverGlass = LiquidGlassDrawable(context, 20f, rimWidthDp = MetadataGlassSpec.RIM_WIDTH_DP)
     private var popoverLabStatusTv: TextView? = null
     private var popoverTimerStatusTv: TextView? = null
@@ -1351,6 +1374,10 @@ class NowPlayingView(
             seekWaveformView.cancelActiveAnimations()
             SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
             SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
+            utilityTrigger.alpha = 1f
+            utilityTriggerIcon.alpha = 1f
+            utilityTriggerIcon.rotation = 0f
+            utilityPopoverContent.alpha = 1f
             SpringAnimatorHelper.cancelSpring(playLoupeView)
             SpringAnimatorHelper.cancelSpring(coverCard, CHANNEL_COVER_DRAG)
             playLoupeView.translationX = 0f
@@ -1820,6 +1847,10 @@ class NowPlayingView(
         SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
         SpringAnimatorHelper.cancelSpring(this, CHANNEL_AMOLED)
         SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
+        utilityTrigger.alpha = 1f
+        utilityTriggerIcon.alpha = 1f
+        utilityTriggerIcon.rotation = 0f
+        utilityPopoverContent.alpha = 1f
         SpringAnimatorHelper.cancelSpring(playLoupeView)
         SpringAnimatorHelper.cancelSpring(coverCard, CHANNEL_COVER_DRAG)
         SpringAnimatorHelper.cancelSpring(playPauseButton, CHANNEL_PLAY_DRAG)
@@ -1882,6 +1913,7 @@ class NowPlayingView(
             setTextColor(0xCCFFFFFF.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            fontFeatureSettings = "tnum"
             background = qualityBadgeGlass
             setPadding(dp(12), dp(4), dp(12), dp(4))
             maxLines = 1
@@ -2739,6 +2771,7 @@ class NowPlayingView(
             text = label
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            fontFeatureSettings = "tnum"
             background = bg
             minimumWidth = dp(44)
             minimumHeight = dp(44)
@@ -3154,27 +3187,29 @@ class NowPlayingView(
             Triple(DisplayMode.LYRICS_FOCUS, R.string.mode_lyrics_short, R.drawable.ic_lyrics)
         )
         modeSlotViews.clear()
+        accentModeSlotViews.clear()
         for ((mode, labelRes, iconRes) in modes) {
-            modeSlotViews.add(ModeSlotView(context, mode, context.getString(labelRes), iconRes))
+            val label = context.getString(labelRes)
+            val baseSlot = ModeSlotView(context, mode, label, iconRes, interactive = false).apply {
+                setSelectedState(false, palette)
+            }
+            val accentSlot = ModeSlotView(context, mode, label, iconRes, interactive = false).apply {
+                setSelectedState(true, palette)
+            }
+            modeSlotViews.add(baseSlot)
+            accentModeSlotViews.add(accentSlot)
         }
         modeScrubPill.foreground = null
-        modeScrubPill.setSlots(modeSlotViews)
+        modeScrubPill.setSlotPairs(modeSlotViews, accentModeSlotViews)
         modeScrubPill.onContinuousProgressChanged = { p ->
             SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
             applyModeProgress(p)
         }
-        modeScrubPill.onSlotPreviewChanged = { idx ->
-            for (i in 0 until modeSlotViews.size) {
-                modeSlotViews[i].setSelectedState(i == idx, palette)
-            }
-        }
+        modeScrubPill.onSlotPreviewChanged = null
         modeScrubPill.onSlotSelected = { idx ->
             val mode = modeSlotViews.getOrNull(idx)?.mode
             if (mode != null) {
                 setDisplayMode(mode, animate = true, syncScrub = false)
-            }
-            for (slot in modeSlotViews) {
-                slot.setSelectedState(slot.mode == displayMode, palette)
             }
         }
         bottomControlDock.addView(
@@ -3526,7 +3561,10 @@ class NowPlayingView(
 
     private fun updateSecondaryPillStates() {
         for (slot in modeSlotViews) {
-            slot.setSelectedState(slot.mode == displayMode, palette)
+            slot.setSelectedState(false, palette)
+        }
+        for (slot in accentModeSlotViews) {
+            slot.setSelectedState(true, palette)
         }
 
         val dspActive = audioEngine?.isTenBandEqEnabled() == true ||
@@ -3630,6 +3668,9 @@ class NowPlayingView(
             setPadding(dp(14), dp(12), dp(14), dp(12))
             isClickable = true
         }
+        utilityPopoverContent.apply {
+            orientation = LinearLayout.VERTICAL
+        }
         popoverTimerChips.clear()
 
         // 1. Audio Lab row (transparent row inside single glass popover - no glass-on-glass)
@@ -3643,8 +3684,8 @@ class NowPlayingView(
             onOpenAudioLab?.invoke()
         }
         popoverLabStatusTv = labStatusTv
-        utilityPopoverCard.addView(labRow)
-        utilityPopoverCard.addView(createPopoverHairline())
+        utilityPopoverContent.addView(labRow)
+        utilityPopoverContent.addView(createPopoverHairline())
 
         // 2. Sleep Timer section (status + inline duration chips)
         val timerHeader = LinearLayout(context).apply {
@@ -3672,7 +3713,7 @@ class NowPlayingView(
         timerHeader.addView(timerIcon, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(10) })
         timerHeader.addView(timerLabel, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         timerHeader.addView(timerStatusTv)
-        utilityPopoverCard.addView(timerHeader)
+        utilityPopoverContent.addView(timerHeader)
 
         val timerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -3699,13 +3740,13 @@ class NowPlayingView(
             popoverTimerChips.add(minutes to chip)
             timerRow.addView(
                 chip,
-                LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                LinearLayout.LayoutParams(0, dp(44), 1f).apply {
                     if (idx < timerDurations.lastIndex) marginEnd = dp(4)
                 }
             )
         }
-        utilityPopoverCard.addView(timerRow)
-        utilityPopoverCard.addView(createPopoverHairline())
+        utilityPopoverContent.addView(timerRow)
+        utilityPopoverContent.addView(createPopoverHairline())
 
         // 3. AMOLED Mode toggle row
         val (amoledRow, amoledStatusTv) = createUtilityRow(
@@ -3718,8 +3759,8 @@ class NowPlayingView(
             refreshUtilityPopoverLiveState()
         }
         popoverAmoledStatusTv = amoledStatusTv
-        utilityPopoverCard.addView(amoledRow)
-        utilityPopoverCard.addView(createPopoverHairline())
+        utilityPopoverContent.addView(amoledRow)
+        utilityPopoverContent.addView(createPopoverHairline())
 
         // 4. A-B Loop inline row
         val abTitle = TextView(context).apply {
@@ -3729,7 +3770,7 @@ class NowPlayingView(
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setPadding(dp(4), dp(8), dp(4), dp(4))
         }
-        utilityPopoverCard.addView(abTitle)
+        utilityPopoverContent.addView(abTitle)
         val abRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -3750,11 +3791,11 @@ class NowPlayingView(
         popoverAbSetATv = setABtn
         popoverAbSetBTv = setBBtn
         popoverAbResetTv = resetAbBtn
-        abRow.addView(setABtn, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(4) })
-        abRow.addView(setBBtn, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(4) })
-        abRow.addView(resetAbBtn, LinearLayout.LayoutParams(0, dp(40), 1f))
-        utilityPopoverCard.addView(abRow)
-        utilityPopoverCard.addView(createPopoverHairline())
+        abRow.addView(setABtn, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(4) })
+        abRow.addView(setBBtn, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(4) })
+        abRow.addView(resetAbBtn, LinearLayout.LayoutParams(0, dp(44), 1f))
+        utilityPopoverContent.addView(abRow)
+        utilityPopoverContent.addView(createPopoverHairline())
 
         // 5. Playback Speed inline row
         val speedRow = LinearLayout(context).apply {
@@ -3779,10 +3820,15 @@ class NowPlayingView(
         val speedUpBtn = createPopoverInlineChip("+") { stepPopoverVocalTempo(1) }
         popoverSpeedValueTv = speedValTv
         speedRow.addView(speedLabel, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        speedRow.addView(speedDownBtn, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(4) })
-        speedRow.addView(speedValTv, LinearLayout.LayoutParams(dp(56), dp(40)).apply { marginEnd = dp(4) })
-        speedRow.addView(speedUpBtn, LinearLayout.LayoutParams(dp(40), dp(40)))
-        utilityPopoverCard.addView(speedRow)
+        speedRow.addView(speedDownBtn, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(4) })
+        speedRow.addView(speedValTv, LinearLayout.LayoutParams(dp(56), dp(44)).apply { marginEnd = dp(4) })
+        speedRow.addView(speedUpBtn, LinearLayout.LayoutParams(dp(44), dp(44)))
+        utilityPopoverContent.addView(speedRow)
+
+        utilityPopoverCard.addView(
+            utilityPopoverContent,
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        )
 
         utilityPopoverScrim.addView(
             utilityPopoverCard,
@@ -3899,14 +3945,19 @@ class NowPlayingView(
         if (!hostActive || reduced) {
             utilityPopoverScrim.alpha = 1f
             utilityPopoverCard.alpha = 1f
+            utilityPopoverContent.alpha = 1f
             utilityPopoverCard.scaleX = 1f
             utilityPopoverCard.scaleY = 1f
+            utilityTrigger.alpha = 0f
+            utilityTriggerIcon.alpha = 0f
+            utilityTriggerIcon.rotation = 45f
             utilityPopoverGlass.setMaterializationProgress(1f)
             return
         }
         val fromScale = UtilityPopoverSpec.INITIAL_SCALE
         utilityPopoverScrim.alpha = 0f
-        utilityPopoverCard.alpha = 0f
+        utilityPopoverCard.alpha = 1f
+        utilityPopoverContent.alpha = 0f
         utilityPopoverCard.scaleX = fromScale
         utilityPopoverCard.scaleY = fromScale
         utilityPopoverGlass.setMaterializationProgress(0.05f)
@@ -3923,14 +3974,21 @@ class NowPlayingView(
                 val s = fromScale + (1f - fromScale) * p
                 utilityPopoverCard.scaleX = s
                 utilityPopoverCard.scaleY = s
-                utilityPopoverCard.alpha = clamped
                 utilityPopoverScrim.alpha = clamped
                 utilityPopoverGlass.setMaterializationProgress(clamped.coerceAtLeast(0.05f))
+                utilityTriggerIcon.alpha = UtilityPopoverSpec.computeInTriggerIconAlpha(clamped)
+                utilityTriggerIcon.rotation = 45f * (1f - utilityTriggerIcon.alpha)
+                utilityTrigger.alpha = UtilityPopoverSpec.computeTriggerMorphAlpha(clamped)
+                utilityPopoverContent.alpha = UtilityPopoverSpec.computeInContentAlpha(clamped)
             },
             onEnd = {
                 utilityPopoverGlass.setMaterializationProgress(1f)
                 utilityPopoverCard.alpha = 1f
+                utilityPopoverContent.alpha = 1f
                 utilityPopoverScrim.alpha = 1f
+                utilityTrigger.alpha = 0f
+                utilityTriggerIcon.alpha = 0f
+                utilityTriggerIcon.rotation = 45f
             }
         )
     }
@@ -3949,34 +4007,46 @@ class NowPlayingView(
             utilityPopoverCard.scaleX = 1f
             utilityPopoverCard.scaleY = 1f
             utilityPopoverCard.alpha = 1f
+            utilityPopoverContent.alpha = 1f
+            utilityTrigger.alpha = 1f
+            utilityTriggerIcon.alpha = 1f
+            utilityTriggerIcon.rotation = 0f
             utilityPopoverGlass.setMaterializationProgress(1f)
             return
         }
         val toScale = UtilityPopoverSpec.INITIAL_SCALE
         val startScale = utilityPopoverCard.scaleX
-        val smooth = SpringAnimatorHelper.SPRING_SMOOTH
+        val outSpring = UtilityPopoverSpec.computeOutSpringProfile()
         SpringAnimatorHelper.animateSpring(
             key = utilityPopoverCard,
             start = 0f,
             target = 1f,
-            stiffness = smooth.stiffness,
-            dampingRatio = smooth.dampingRatio,
+            stiffness = outSpring.stiffness,
+            dampingRatio = outSpring.dampingRatio,
             channel = CHANNEL_POPOVER,
             onUpdate = { p ->
                 val clamped = p.coerceIn(0f, 1f)
                 val s = startScale + (toScale - startScale) * p
                 utilityPopoverCard.scaleX = s
                 utilityPopoverCard.scaleY = s
-                utilityPopoverCard.alpha = 1f - clamped
+                utilityPopoverContent.alpha = UtilityPopoverSpec.computeOutContentAlpha(clamped)
                 utilityPopoverScrim.alpha = 1f - clamped
                 utilityPopoverGlass.setMaterializationProgress((1f - clamped).coerceAtLeast(0.05f))
+                val triggerReveal = ((clamped - 0.55f) / 0.45f).coerceIn(0f, 1f)
+                utilityTrigger.alpha = triggerReveal
+                utilityTriggerIcon.alpha = triggerReveal
+                utilityTriggerIcon.rotation = 45f * (1f - triggerReveal)
             },
             onEnd = {
                 utilityPopoverScrim.visibility = View.GONE
                 utilityPopoverCard.scaleX = 1f
                 utilityPopoverCard.scaleY = 1f
                 utilityPopoverCard.alpha = 1f
+                utilityPopoverContent.alpha = 1f
                 utilityPopoverScrim.alpha = 1f
+                utilityTrigger.alpha = 1f
+                utilityTriggerIcon.alpha = 1f
+                utilityTriggerIcon.rotation = 0f
                 utilityPopoverGlass.setMaterializationProgress(1f)
             }
         )
@@ -4166,7 +4236,8 @@ class NowPlayingView(
         context: Context,
         val mode: DisplayMode,
         label: String,
-        iconRes: Int
+        iconRes: Int,
+        interactive: Boolean = true
     ) : LinearLayout(context) {
 
         private val density = resources.displayMetrics.density
@@ -4191,7 +4262,9 @@ class NowPlayingView(
 
             addView(iconView, LayoutParams((15 * density).toInt(), (15 * density).toInt()))
             addView(labelView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
+            if (interactive) {
+                LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
+            }
         }
 
         fun setSelectedState(selected: Boolean, palette: CoverPalette) {
@@ -4233,7 +4306,8 @@ class NowPlayingView(
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(12), dp(8), dp(8), dp(8))
                 background = GradientDrawable().apply {
-                    setColor(LiquidGlassDrawable.LayerTokens.nestedCardColor(isDarkMode = true))
+                    setColor(0x1AFFFFFF)
+                    setStroke((0.5f * density).toInt().coerceAtLeast(1), LiquidGlassDrawable.LayerTokens.DARK_HAIRLINE)
                     cornerRadius = 14f * density
                 }
                 layoutParams = RecyclerView.LayoutParams(

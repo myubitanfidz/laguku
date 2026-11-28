@@ -348,6 +348,7 @@ class AudioLabSheetView(
                 setTextColor(0xA3FFFFFF.toInt())
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                fontFeatureSettings = "tnum"
                 gravity = Gravity.CENTER
                 maxLines = 1
             }
@@ -510,7 +511,7 @@ class AudioLabSheetView(
                 val timeLabel = "${sec / 60}:${(sec % 60).toString().padStart(2, '0')}"
                 val btn = createChipButton("$timeLabel \u2022 ${ch.title}") {
                     callbacks?.onJumpToChapter(ch.startMs)
-                }
+                }.apply { fontFeatureSettings = "tnum" }
                 bodyContainer.addView(btn, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(48)).apply {
                     bottomMargin = dp(6)
                 })
@@ -552,7 +553,7 @@ class AudioLabSheetView(
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(42)
+            minimumHeight = dp(48)
             setPadding(0, dp(2), 0, dp(2))
         }
         val labelTv = TextView(context).apply {
