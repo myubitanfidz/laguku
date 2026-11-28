@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.LinearGradient
@@ -15,16 +16,20 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.widget.RemoteViews
 import com.laguku.player.MainActivity
 import com.laguku.player.R
+import com.laguku.player.metadata.BinaryTagReader
+import com.laguku.player.metadata.SongDisplayFormatter
 import com.laguku.player.model.CoverPalette
 import com.laguku.player.model.Track
 import com.laguku.player.service.PlaybackService
 import com.laguku.player.ui.glass.CoverPaletteExtractor
 import com.laguku.player.ui.glass.StackBlur
+import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.pow
@@ -197,14 +202,145 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
         }
     }
 
+    data class WidgetPlaybackSnapshot(
+        val trackId: Long = -1L,
+        val trackUri: String = "",
+        val filePath: String = "",
+        val displayTitle: String = "",
+        val artist: String = "",
+        val album: String = "",
+        val qualityBadge: String = "",
+        val durationMs: Long = 0L,
+        val isPlaying: Boolean = false,
+        val queueIndex: Int = -1
+    ) {
+        fun hasTrack(): Boolean {
+            return trackId > 0L || trackUri.isNotBlank() || filePath.isNotBlank() || displayTitle.isNotBlank()
+        }
+
+        companion object {
+            val EMPTY = WidgetPlaybackSnapshot()
+
+            fun fromTrack(track: Track?, isPlaying: Boolean, queueIndex: Int): WidgetPlaybackSnapshot {
+                if (track == null) return EMPTY.copy(isPlaying = false)
+                return WidgetPlaybackSnapshot(
+                    trackId = track.id,
+                    trackUri = track.contentUri,
+                    filePath = track.path,
+                    displayTitle = SongDisplayFormatter.formatTitle(track.title, track.artist, fallback = ""),
+                    artist = SongDisplayFormatter.formatArtist(track.artist, fallback = ""),
+                    album = track.album,
+                    qualityBadge = track.quality.formatBadge(),
+                    durationMs = track.durationMs,
+                    isPlaying = isPlaying,
+                    queueIndex = queueIndex
+                )
+            }
+        }
+    }
+
+    object WidgetSyncLogic {
+        fun resolveAuthoritativeSnapshot(
+            liveTrack: Track?,
+            livePlaying: Boolean,
+            liveQueueIndex: Int,
+            persisted: WidgetPlaybackSnapshot
+        ): WidgetPlaybackSnapshot {
+            if (liveTrack != null) {
+                return WidgetPlaybackSnapshot.fromTrack(liveTrack, livePlaying, liveQueueIndex)
+            }
+            return if (persisted.hasTrack()) {
+                persisted.copy(isPlaying = false)
+            } else {
+                WidgetPlaybackSnapshot.EMPTY
+            }
+        }
+
+        fun findMatchingTrackIndex(
+            tracks: List<Track>,
+            trackId: Long,
+            trackUri: String?,
+            filePath: String?
+        ): Int {
+            if (tracks.isEmpty()) return -1
+            if (trackId > 0L) {
+                val byId = tracks.indexOfFirst { it.id == trackId }
+                if (byId >= 0) return byId
+            }
+            if (!trackUri.isNullOrBlank()) {
+                val byUri = tracks.indexOfFirst { it.contentUri == trackUri }
+                if (byUri >= 0) return byUri
+            }
+            if (!filePath.isNullOrBlank()) {
+                val byPath = tracks.indexOfFirst { it.path == filePath }
+                if (byPath >= 0) return byPath
+            }
+            return -1
+        }
+
+        fun resolveColdStartTargetIndex(
+            tracks: List<Track>,
+            action: String,
+            trackId: Long,
+            trackUri: String?,
+            filePath: String?,
+            fallbackIndex: Int
+        ): Int {
+            if (tracks.isEmpty()) return -1
+            val matched = findMatchingTrackIndex(tracks, trackId, trackUri, filePath)
+            val base = when {
+                matched >= 0 -> matched
+                fallbackIndex in tracks.indices -> fallbackIndex
+                else -> 0
+            }
+            return when (action) {
+                PlaybackService.ACTION_NEXT -> (base + 1) % tracks.size
+                PlaybackService.ACTION_PREVIOUS -> if (base > 0) base - 1 else tracks.lastIndex
+                else -> base
+            }
+        }
+
+        fun resolveWidgetActionToServiceAction(widgetAction: String?): String? {
+            return when (widgetAction) {
+                ACTION_WIDGET_PLAY_PAUSE -> PlaybackService.ACTION_PLAY_PAUSE
+                ACTION_WIDGET_NEXT -> PlaybackService.ACTION_NEXT
+                ACTION_WIDGET_PREV -> PlaybackService.ACTION_PREVIOUS
+                else -> null
+            }
+        }
+    }
+
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        val appContext = context.applicationContext
+        val manager = AppWidgetManager.getInstance(appContext)
+        val ids = manager.getAppWidgetIds(ComponentName(appContext, LagukuPillWidgetProvider::class.java))
+        if (ids.isNotEmpty()) {
+            onUpdate(appContext, manager, ids)
+        }
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
-        if (intent.action == ACTION_WIDGET_PINNED) {
-            val appContext = context.applicationContext
-            val manager = AppWidgetManager.getInstance(appContext)
-            val ids = manager.getAppWidgetIds(ComponentName(appContext, LagukuPillWidgetProvider::class.java))
-            if (ids.isNotEmpty()) {
-                onUpdate(appContext, manager, ids)
+        val appContext = context.applicationContext
+        when (intent.action) {
+            ACTION_WIDGET_PINNED -> {
+                val manager = AppWidgetManager.getInstance(appContext)
+                val ids = manager.getAppWidgetIds(ComponentName(appContext, LagukuPillWidgetProvider::class.java))
+                if (ids.isNotEmpty()) {
+                    onUpdate(appContext, manager, ids)
+                }
+            }
+            ACTION_WIDGET_PLAY_PAUSE,
+            ACTION_WIDGET_NEXT,
+            ACTION_WIDGET_PREV -> {
+                val serviceAction = WidgetSyncLogic.resolveWidgetActionToServiceAction(intent.action) ?: return
+                val persisted = loadSnapshot(appContext)
+                val trackId = intent.getLongExtra(EXTRA_WIDGET_TRACK_ID, persisted.trackId)
+                val trackUri = intent.getStringExtra(EXTRA_WIDGET_TRACK_URI)?.takeIf { it.isNotBlank() } ?: persisted.trackUri
+                val trackPath = intent.getStringExtra(EXTRA_WIDGET_TRACK_PATH)?.takeIf { it.isNotBlank() } ?: persisted.filePath
+                val queueIndex = intent.getIntExtra(EXTRA_WIDGET_QUEUE_INDEX, persisted.queueIndex)
+                dispatchActionToPlaybackService(appContext, serviceAction, trackId, trackUri, trackPath, queueIndex)
             }
         }
     }
@@ -214,25 +350,29 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
-        val state = cachedState
         val appContext = context.applicationContext
+        val state = resolveCurrentWidgetState(appContext)
         val density = appContext.resources.displayMetrics.density
-        var needsAsyncBackdrop = false
+        var needsAsyncRender = state.snapshot.filePath.isNotBlank() &&
+            (state.artworkPath != state.snapshot.filePath || state.roundedArtworkBitmap == null || state.roundedArtworkBitmap.isRecycled)
+
         for (appWidgetId in appWidgetIds) {
             val options = appWidgetManager.getAppWidgetOptions(appWidgetId)
             val minWidthDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, DEFAULT_MIN_WIDTH_DP)
             val minHeightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, DEFAULT_MIN_HEIGHT_DP)
             val (bmpW, bmpH) = WidgetOpticsMath.computeBackdropSizePx(minWidthDp, minHeightDp, density)
-            val key = BackdropCacheKey(bmpW, bmpH, state.dominantColor, state.isPlaying)
+            val key = BackdropCacheKey(bmpW, bmpH, state.dominantColor, state.snapshot.isPlaying)
             val cachedBmp = backdropCache.get(key)?.takeIf { !it.isRecycled }
-            if (cachedBmp == null) needsAsyncBackdrop = true
+            if (cachedBmp == null) needsAsyncRender = true
             applyWidgetUpdate(appContext, appWidgetManager, appWidgetId, state, cachedBmp, options)
         }
-        if (needsAsyncBackdrop) {
+        if (needsAsyncRender) {
             val idsCopy = appWidgetIds.copyOf()
             widgetExecutor.execute {
+                val hydrated = hydrateArtworkIfNeeded(appContext, resolveCurrentWidgetState(appContext))
+                cachedState = hydrated
                 for (id in idsCopy) {
-                    renderAndApplyForWidgetId(appContext, appWidgetManager, id, cachedState)
+                    renderAndApplyForWidgetId(appContext, appWidgetManager, id, hydrated)
                 }
             }
         }
@@ -246,17 +386,19 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
     ) {
         super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
         val appContext = context.applicationContext
-        val state = cachedState
+        val state = resolveCurrentWidgetState(appContext)
         val density = appContext.resources.displayMetrics.density
         val minWidthDp = newOptions.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, DEFAULT_MIN_WIDTH_DP)
         val minHeightDp = newOptions.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, DEFAULT_MIN_HEIGHT_DP)
         val (bmpW, bmpH) = WidgetOpticsMath.computeBackdropSizePx(minWidthDp, minHeightDp, density)
-        val key = BackdropCacheKey(bmpW, bmpH, state.dominantColor, state.isPlaying)
+        val key = BackdropCacheKey(bmpW, bmpH, state.dominantColor, state.snapshot.isPlaying)
         val cachedBmp = backdropCache.get(key)?.takeIf { !it.isRecycled }
         applyWidgetUpdate(appContext, appWidgetManager, appWidgetId, state, cachedBmp, newOptions)
-        if (cachedBmp == null) {
+        if (cachedBmp == null || (state.snapshot.filePath.isNotBlank() && state.roundedArtworkBitmap == null)) {
             widgetExecutor.execute {
-                renderAndApplyForWidgetId(appContext, appWidgetManager, appWidgetId, cachedState, newOptions)
+                val hydrated = hydrateArtworkIfNeeded(appContext, resolveCurrentWidgetState(appContext))
+                cachedState = hydrated
+                renderAndApplyForWidgetId(appContext, appWidgetManager, appWidgetId, hydrated, newOptions)
             }
         }
     }
@@ -275,8 +417,7 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
     }
 
     private data class CachedWidgetState(
-        val track: Track? = null,
-        val isPlaying: Boolean = false,
+        val snapshot: WidgetPlaybackSnapshot = WidgetPlaybackSnapshot.EMPTY,
         val artworkPath: String? = null,
         val artworkIdentity: Int = 0,
         val palette: CoverPalette = CoverPaletteExtractor.defaultPalette(),
@@ -287,19 +428,40 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
 
     companion object {
         const val EXTRA_OPEN_NOW_PLAYING = "com.laguku.player.EXTRA_OPEN_NOW_PLAYING"
+        const val EXTRA_WIDGET_TRACK_ID = "com.laguku.player.EXTRA_WIDGET_TRACK_ID"
+        const val EXTRA_WIDGET_TRACK_URI = "com.laguku.player.EXTRA_WIDGET_TRACK_URI"
+        const val EXTRA_WIDGET_TRACK_PATH = "com.laguku.player.EXTRA_WIDGET_TRACK_PATH"
+        const val EXTRA_WIDGET_QUEUE_INDEX = "com.laguku.player.EXTRA_WIDGET_QUEUE_INDEX"
+
         const val ACTION_WIDGET_PINNED = "com.laguku.player.action.WIDGET_PINNED"
+        const val ACTION_WIDGET_PLAY_PAUSE = "com.laguku.player.widget.ACTION_PLAY_PAUSE"
+        const val ACTION_WIDGET_NEXT = "com.laguku.player.widget.ACTION_NEXT"
+        const val ACTION_WIDGET_PREV = "com.laguku.player.widget.ACTION_PREV"
+        const val ACTION_WIDGET_OPEN_PLAYER = "com.laguku.player.widget.ACTION_OPEN_PLAYER"
+
+        const val REQ_OPEN_PLAYER = 200
+        const val REQ_PREV = 201
+        const val REQ_PLAY_PAUSE = 202
+        const val REQ_NEXT = 203
+        const val REQ_PIN_WIDGET = 204
+
+        private const val PREFS_NAME = "laguku_widget_state"
+        private const val KEY_TRACK_ID = "track_id"
+        private const val KEY_TRACK_URI = "track_uri"
+        private const val KEY_FILE_PATH = "file_path"
+        private const val KEY_DISPLAY_TITLE = "display_title"
+        private const val KEY_ARTIST = "artist"
+        private const val KEY_ALBUM = "album"
+        private const val KEY_QUALITY_BADGE = "quality_badge"
+        private const val KEY_DURATION_MS = "duration_ms"
+        private const val KEY_IS_PLAYING = "is_playing"
+        private const val KEY_QUEUE_INDEX = "queue_index"
 
         private const val ARTWORK_SIZE_PX = 128
         private const val STACK_BLUR_RADIUS = 12
 
         private const val DEFAULT_MIN_WIDTH_DP = 250
         private const val DEFAULT_MIN_HEIGHT_DP = 56
-
-        private const val REQ_OPEN_NOW_PLAYING = 200
-        private const val REQ_PREV = 201
-        private const val REQ_PLAY_PAUSE = 202
-        private const val REQ_NEXT = 203
-        private const val REQ_PIN_WIDGET = 204
 
         private const val SHEEN_TOP_COLOR = 0x36FFFFFF
         private const val SHEEN_BOTTOM_COLOR = 0x00FFFFFF
@@ -317,6 +479,160 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
         private var pendingRecycleBackdrop: Bitmap? = null
         private var pendingRecycleBlurred: Bitmap? = null
         private var pendingRecycleArtwork: Bitmap? = null
+
+        fun persistSnapshot(
+            context: Context,
+            track: Track?,
+            isPlaying: Boolean,
+            queueIndex: Int = -1
+        ) {
+            val snapshot = WidgetPlaybackSnapshot.fromTrack(track, isPlaying, queueIndex)
+            saveSnapshot(context, snapshot)
+        }
+
+        fun saveSnapshot(context: Context, snapshot: WidgetPlaybackSnapshot) {
+            runCatching {
+                val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                prefs.edit()
+                    .putLong(KEY_TRACK_ID, snapshot.trackId)
+                    .putString(KEY_TRACK_URI, snapshot.trackUri)
+                    .putString(KEY_FILE_PATH, snapshot.filePath)
+                    .putString(KEY_DISPLAY_TITLE, snapshot.displayTitle)
+                    .putString(KEY_ARTIST, snapshot.artist)
+                    .putString(KEY_ALBUM, snapshot.album)
+                    .putString(KEY_QUALITY_BADGE, snapshot.qualityBadge)
+                    .putLong(KEY_DURATION_MS, snapshot.durationMs)
+                    .putBoolean(KEY_IS_PLAYING, snapshot.isPlaying)
+                    .putInt(KEY_QUEUE_INDEX, snapshot.queueIndex)
+                    .apply()
+            }
+        }
+
+        fun loadSnapshot(context: Context): WidgetPlaybackSnapshot {
+            return runCatching {
+                val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                WidgetPlaybackSnapshot(
+                    trackId = prefs.getLong(KEY_TRACK_ID, -1L),
+                    trackUri = prefs.getString(KEY_TRACK_URI, "").orEmpty(),
+                    filePath = prefs.getString(KEY_FILE_PATH, "").orEmpty(),
+                    displayTitle = prefs.getString(KEY_DISPLAY_TITLE, "").orEmpty(),
+                    artist = prefs.getString(KEY_ARTIST, "").orEmpty(),
+                    album = prefs.getString(KEY_ALBUM, "").orEmpty(),
+                    qualityBadge = prefs.getString(KEY_QUALITY_BADGE, "").orEmpty(),
+                    durationMs = prefs.getLong(KEY_DURATION_MS, 0L),
+                    isPlaying = prefs.getBoolean(KEY_IS_PLAYING, false),
+                    queueIndex = prefs.getInt(KEY_QUEUE_INDEX, -1)
+                )
+            }.getOrDefault(WidgetPlaybackSnapshot.EMPTY)
+        }
+
+        private fun resolveCurrentWidgetState(context: Context): CachedWidgetState {
+            val live = PlaybackService.getLiveWidgetState()
+            val persisted = loadSnapshot(context)
+            val authoritative = WidgetSyncLogic.resolveAuthoritativeSnapshot(
+                liveTrack = live?.track,
+                livePlaying = live?.isPlaying == true,
+                liveQueueIndex = live?.queueIndex ?: -1,
+                persisted = persisted
+            )
+            val prev = cachedState
+            val sameTrack = authoritative.filePath.isNotBlank() && authoritative.filePath == prev.artworkPath
+            return if (sameTrack) {
+                prev.copy(snapshot = authoritative)
+            } else {
+                CachedWidgetState(snapshot = authoritative)
+            }
+        }
+
+        private fun hydrateArtworkIfNeeded(context: Context, state: CachedWidgetState): CachedWidgetState {
+            val path = state.snapshot.filePath
+            if (path.isBlank()) return state
+            val prev = cachedState
+            if (path == prev.artworkPath &&
+                prev.roundedArtworkBitmap != null &&
+                !prev.roundedArtworkBitmap.isRecycled &&
+                prev.blurred64 != null &&
+                !prev.blurred64.isRecycled
+            ) {
+                return prev.copy(snapshot = state.snapshot)
+            }
+            val liveArt = PlaybackService.getLiveWidgetState()
+                ?.takeIf { it.track?.path == path }
+                ?.artwork
+                ?.takeIf { !it.isRecycled }
+            val decoded = liveArt ?: runCatching {
+                val bytes = BinaryTagReader.read(File(path)).artworkBytes ?: return@runCatching null
+                decodeBoundedArtwork(bytes, ARTWORK_SIZE_PX * 2)
+            }.getOrNull() ?: return state
+
+            val palette = CoverPaletteExtractor.extract(decoded)
+            val dominantColor = palette.glassTint
+            val blurred64 = StackBlur.createBlurredBackdrop(decoded, radius = STACK_BLUR_RADIUS)
+            val density = context.resources.displayMetrics.density
+            val cornerPx = WidgetOpticsMath.computeConcentricArtworkRadiusPx(
+                artworkSizePx = ARTWORK_SIZE_PX,
+                capsuleHeightDp = DEFAULT_MIN_HEIGHT_DP - WidgetOpticsMath.OUTER_MARGIN_DP * 2f
+            )
+            val roundedArt = createRoundedArtworkBitmap(decoded, cornerPx, density)
+            val artId = System.identityHashCode(decoded)
+            if (decoded !== liveArt && !decoded.isRecycled) {
+                decoded.recycle()
+            }
+            return CachedWidgetState(
+                snapshot = state.snapshot,
+                artworkPath = path,
+                artworkIdentity = artId,
+                palette = palette,
+                dominantColor = dominantColor,
+                blurred64 = blurred64,
+                roundedArtworkBitmap = roundedArt
+            )
+        }
+
+        private fun decodeBoundedArtwork(bytes: ByteArray, maxDim: Int): Bitmap? {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val w = bounds.outWidth
+            val h = bounds.outHeight
+            if (w <= 0 || h <= 0) return null
+            var sample = 1
+            while (w / sample > maxDim * 2 || h / sample > maxDim * 2) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        }
+
+        private fun dispatchActionToPlaybackService(
+            context: Context,
+            serviceAction: String,
+            trackId: Long,
+            trackUri: String,
+            trackPath: String,
+            queueIndex: Int
+        ) {
+            val serviceIntent = Intent(context, PlaybackService::class.java).apply {
+                action = serviceAction
+                putExtra(EXTRA_WIDGET_TRACK_ID, trackId)
+                putExtra(EXTRA_WIDGET_TRACK_URI, trackUri)
+                putExtra(EXTRA_WIDGET_TRACK_PATH, trackPath)
+                putExtra(EXTRA_WIDGET_QUEUE_INDEX, queueIndex)
+            }
+            val started = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(serviceIntent)
+                } else {
+                    context.startService(serviceIntent)
+                }
+                true
+            }.getOrDefault(false)
+            if (!started) {
+                runCatching { context.startService(serviceIntent) }
+            }
+        }
 
         /**
          * Resolves adaptive layout mode from launcher-supplied widget dimensions in dp.
@@ -383,12 +699,15 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
             context: Context,
             track: Track?,
             isPlaying: Boolean,
-            artworkBitmap: Bitmap?
+            artworkBitmap: Bitmap?,
+            queueIndex: Int = -1
         ) {
             val appContext = context.applicationContext
+            val snapshot = WidgetPlaybackSnapshot.fromTrack(track, isPlaying, queueIndex)
+            saveSnapshot(appContext, snapshot)
             val artworkRef = if (artworkBitmap != null && !artworkBitmap.isRecycled) artworkBitmap else null
             val artworkId = artworkRef?.let { System.identityHashCode(it) } ?: 0
-            val trackPath = track?.path
+            val trackPath = snapshot.filePath.takeIf { it.isNotBlank() }
 
             widgetExecutor.execute {
                 val appWidgetManager = AppWidgetManager.getInstance(appContext)
@@ -432,8 +751,7 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
                 }
 
                 val nextState = CachedWidgetState(
-                    track = track,
-                    isPlaying = isPlaying,
+                    snapshot = snapshot,
                     artworkPath = trackPath,
                     artworkIdentity = artworkId,
                     palette = palette,
@@ -467,7 +785,7 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
             val minHeightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, DEFAULT_MIN_HEIGHT_DP)
             val density = context.resources.displayMetrics.density
             val (bmpW, bmpH) = WidgetOpticsMath.computeBackdropSizePx(minWidthDp, minHeightDp, density)
-            val key = BackdropCacheKey(bmpW, bmpH, state.dominantColor, state.isPlaying)
+            val key = BackdropCacheKey(bmpW, bmpH, state.dominantColor, state.snapshot.isPlaying)
 
             var backdrop = backdropCache.get(key)?.takeIf { !it.isRecycled }
             var evicted: Bitmap? = null
@@ -479,7 +797,7 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
                     palette = state.palette,
                     dominantColor = state.dominantColor,
                     blurred64 = state.blurred64?.takeIf { !it.isRecycled },
-                    isPlaying = state.isPlaying
+                    isPlaying = state.snapshot.isPlaying
                 )
                 evicted = backdropCache.put(key, backdrop)
             }
@@ -523,19 +841,18 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
             val mode = resolveLayoutMode(minWidthDp, minHeightDp)
 
             val views = RemoteViews(context.packageName, R.layout.widget_laguku_pill)
-            val track = state.track
+            val snap = state.snapshot
 
-            if (track == null) {
+            if (!snap.hasTrack()) {
                 views.setTextViewText(R.id.widget_title, context.getString(R.string.widget_idle_title))
                 views.setTextViewText(R.id.widget_artist, context.getString(R.string.widget_idle_subtitle))
                 views.setTextViewText(R.id.widget_meta, "")
                 views.setViewVisibility(R.id.widget_meta, View.GONE)
             } else {
-                val title = track.title.ifBlank { context.getString(R.string.unknown_title) }
-                val artist = track.artist.ifBlank { context.getString(R.string.unknown_artist) }
-                val album = track.album.ifBlank { context.getString(R.string.unknown_album) }
-                val qualityBadge = track.quality.formatBadge()
-                val meta = if (qualityBadge.isNotBlank()) "$album \u2022 $qualityBadge" else album
+                val title = snap.displayTitle.ifBlank { context.getString(R.string.unknown_title) }
+                val artist = snap.artist.ifBlank { context.getString(R.string.unknown_artist) }
+                val album = snap.album.ifBlank { context.getString(R.string.unknown_album) }
+                val meta = if (snap.qualityBadge.isNotBlank()) "$album \u2022 ${snap.qualityBadge}" else album
 
                 views.setTextViewText(R.id.widget_title, title)
                 views.setTextViewText(R.id.widget_artist, artist)
@@ -553,7 +870,7 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
 
             views.setImageViewResource(
                 R.id.widget_btn_play_pause,
-                if (state.isPlaying) R.drawable.ic_pause else R.drawable.ic_play
+                if (snap.isPlaying) R.drawable.ic_pause else R.drawable.ic_play
             )
 
             val backdrop = backdropBitmap?.takeIf { !it.isRecycled }
@@ -574,12 +891,17 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
             }
 
             val openIntent = Intent(context, MainActivity::class.java).apply {
+                action = ACTION_WIDGET_OPEN_PLAYER
                 putExtra(EXTRA_OPEN_NOW_PLAYING, true)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(EXTRA_WIDGET_TRACK_ID, snap.trackId)
+                putExtra(EXTRA_WIDGET_TRACK_URI, snap.trackUri)
+                putExtra(EXTRA_WIDGET_TRACK_PATH, snap.filePath)
+                putExtra(EXTRA_WIDGET_QUEUE_INDEX, snap.queueIndex)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
             val openPendingIntent = PendingIntent.getActivity(
                 context,
-                REQ_OPEN_NOW_PLAYING,
+                REQ_OPEN_PLAYER,
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
@@ -587,39 +909,49 @@ class LagukuPillWidgetProvider : AppWidgetProvider() {
 
             views.setOnClickPendingIntent(
                 R.id.widget_btn_prev,
-                createControlPendingIntent(
+                createWidgetControlPendingIntent(
                     context = context,
-                    action = PlaybackService.ACTION_PREVIOUS,
-                    requestCode = REQ_PREV
+                    widgetAction = ACTION_WIDGET_PREV,
+                    requestCode = REQ_PREV,
+                    snapshot = snap
                 )
             )
             views.setOnClickPendingIntent(
                 R.id.widget_btn_play_pause,
-                createControlPendingIntent(
+                createWidgetControlPendingIntent(
                     context = context,
-                    action = PlaybackService.ACTION_PLAY_PAUSE,
-                    requestCode = REQ_PLAY_PAUSE
+                    widgetAction = ACTION_WIDGET_PLAY_PAUSE,
+                    requestCode = REQ_PLAY_PAUSE,
+                    snapshot = snap
                 )
             )
             views.setOnClickPendingIntent(
                 R.id.widget_btn_next,
-                createControlPendingIntent(
+                createWidgetControlPendingIntent(
                     context = context,
-                    action = PlaybackService.ACTION_NEXT,
-                    requestCode = REQ_NEXT
+                    widgetAction = ACTION_WIDGET_NEXT,
+                    requestCode = REQ_NEXT,
+                    snapshot = snap
                 )
             )
 
             appWidgetManager.updateAppWidget(appWidgetId, views)
         }
 
-        private fun createControlPendingIntent(
+        private fun createWidgetControlPendingIntent(
             context: Context,
-            action: String,
-            requestCode: Int
+            widgetAction: String,
+            requestCode: Int,
+            snapshot: WidgetPlaybackSnapshot
         ): PendingIntent {
-            val intent = Intent(context, PlaybackService::class.java).setAction(action)
-            return PendingIntent.getForegroundService(
+            val intent = Intent(context, LagukuPillWidgetProvider::class.java).apply {
+                action = widgetAction
+                putExtra(EXTRA_WIDGET_TRACK_ID, snapshot.trackId)
+                putExtra(EXTRA_WIDGET_TRACK_URI, snapshot.trackUri)
+                putExtra(EXTRA_WIDGET_TRACK_PATH, snapshot.filePath)
+                putExtra(EXTRA_WIDGET_QUEUE_INDEX, snapshot.queueIndex)
+            }
+            return PendingIntent.getBroadcast(
                 context,
                 requestCode,
                 intent,

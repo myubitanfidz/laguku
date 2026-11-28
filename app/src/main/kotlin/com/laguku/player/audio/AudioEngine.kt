@@ -380,7 +380,7 @@ class AudioEngine(private val context: Context) {
         }
     }
 
-    fun setQueue(tracks: List<Track>, startIndex: Int = 0) {
+    fun setQueue(tracks: List<Track>, startIndex: Int = 0, startPlaying: Boolean = true) {
         if (released.get()) return
         val selectedTrack: Track?
         synchronized(stateLock) {
@@ -409,9 +409,42 @@ class AudioEngine(private val context: Context) {
             setPlayingState(false)
             notifyQueueCompleted()
         } else {
-            loadAndStart(selectedTrack, startPlaying = true, fadeOutFirst = false)
+            loadAndStart(selectedTrack, startPlaying = startPlaying, fadeOutFirst = false)
         }
         notifyQueueChanged()
+    }
+
+    fun playTrackByIdentity(
+        trackId: Long,
+        trackUri: String?,
+        filePath: String?,
+        startPlaying: Boolean = true
+    ): Boolean {
+        if (released.get()) return false
+        val matchedTrack: Track?
+        val wasPlaying = playing
+        synchronized(stateLock) {
+            if (originalQueue.isEmpty()) return false
+            val origIdx = originalQueue.indexOfFirst { track ->
+                (trackId > 0L && track.id == trackId) ||
+                    (!trackUri.isNullOrBlank() && track.contentUri == trackUri) ||
+                    (!filePath.isNullOrBlank() && track.path == filePath)
+            }
+            if (origIdx < 0) return false
+            val existingOrderPos = playOrder.indexOf(origIdx)
+            if (existingOrderPos >= 0) {
+                orderIndex = existingOrderPos
+            } else {
+                playOrder = originalQueue.indices.toList()
+                orderIndex = origIdx
+            }
+            matchedTrack = originalQueue[playOrder[orderIndex]]
+        }
+        if (matchedTrack != null) {
+            loadAndStart(matchedTrack, startPlaying = startPlaying, fadeOutFirst = wasPlaying && startPlaying)
+            return true
+        }
+        return false
     }
 
     fun playTrack(index: Int) {

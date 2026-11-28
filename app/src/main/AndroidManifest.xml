@@ -95,6 +95,10 @@
             android:label="@string/widget_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.laguku.player.widget.ACTION_PLAY_PAUSE" />
+                <action android:name="com.laguku.player.widget.ACTION_NEXT" />
+                <action android:name="com.laguku.player.widget.ACTION_PREV" />
+                <action android:name="com.laguku.player.action.WIDGET_PINNED" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

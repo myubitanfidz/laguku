@@ -120,6 +120,10 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
     private var amoledOverlayProgress: Float = 0f
     private var pendingShuffleAllFromShortcut: Boolean = false
     private var pendingViewUri: Uri? = null
+    private var pendingWidgetTrackId: Long = -1L
+    private var pendingWidgetTrackUri: String? = null
+    private var pendingWidgetTrackPath: String? = null
+    private var pendingOpenNowPlayingFromWidget: Boolean = false
     private var lastObservedInstallEventMs: Long = 0L
     private val trackInstalledListener: (TrackInstalledEvent) -> Unit = { event ->
         runOnUiThread {
@@ -168,6 +172,8 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             if (viewUri != null) {
                 pendingViewUri = null
                 openAndPlayExternalUri(viewUri)
+            } else if (pendingOpenNowPlayingFromWidget || hasPendingWidgetTarget()) {
+                resolvePendingWidgetTarget()
             } else if (pendingShuffleAllFromShortcut && cachedTracks.isNotEmpty()) {
                 pendingShuffleAllFromShortcut = false
                 onShufflePlayAll(cachedTracks)
@@ -376,6 +382,9 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         currentActiveQueue = tracks
         nowPlayingView.setQueueSnapshot(tracks)
         val selected = tracks.getOrNull(startIndex)
+        if (selected != null) {
+            LagukuPillWidgetProvider.persistSnapshot(applicationContext, selected, isPlaying = true, queueIndex = startIndex)
+        }
         audioEngine?.setQueue(tracks, startIndex)
         if (selected != null) {
             val resumeMs = stateStore?.shouldAutoResume(selected)
@@ -906,8 +915,111 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
                 toggleAmoledNightMode(forceOn = true)
             }
         }
-        if (intent?.getBooleanExtra(EXTRA_OPEN_NOW_PLAYING, false) == true) {
-            intent.removeExtra(EXTRA_OPEN_NOW_PLAYING)
+        val fromWidgetOpen = intent?.getBooleanExtra(EXTRA_OPEN_NOW_PLAYING, false) == true ||
+            intent?.action == LagukuPillWidgetProvider.ACTION_WIDGET_OPEN_PLAYER
+        if (fromWidgetOpen) {
+            intent?.removeExtra(EXTRA_OPEN_NOW_PLAYING)
+            val widgetTrackId = intent?.getLongExtra(LagukuPillWidgetProvider.EXTRA_WIDGET_TRACK_ID, -1L) ?: -1L
+            val widgetTrackUri = intent?.getStringExtra(LagukuPillWidgetProvider.EXTRA_WIDGET_TRACK_URI)
+            val widgetTrackPath = intent?.getStringExtra(LagukuPillWidgetProvider.EXTRA_WIDGET_TRACK_PATH)
+            val persisted = LagukuPillWidgetProvider.loadSnapshot(applicationContext)
+            pendingWidgetTrackId = if (widgetTrackId > 0L) widgetTrackId else persisted.trackId
+            pendingWidgetTrackUri = widgetTrackUri?.takeIf { it.isNotBlank() } ?: persisted.trackUri.takeIf { it.isNotBlank() }
+            pendingWidgetTrackPath = widgetTrackPath?.takeIf { it.isNotBlank() } ?: persisted.filePath.takeIf { it.isNotBlank() }
+            pendingOpenNowPlayingFromWidget = true
+            resolvePendingWidgetTarget()
+        }
+    }
+
+    private fun hasPendingWidgetTarget(): Boolean {
+        return pendingWidgetTrackId > 0L ||
+            !pendingWidgetTrackUri.isNullOrBlank() ||
+            !pendingWidgetTrackPath.isNullOrBlank()
+    }
+
+    private fun clearPendingWidgetTarget() {
+        pendingWidgetTrackId = -1L
+        pendingWidgetTrackUri = null
+        pendingWidgetTrackPath = null
+        pendingOpenNowPlayingFromWidget = false
+    }
+
+    private fun resolvePendingWidgetTarget() {
+        val eng = audioEngine
+        if (eng == null) {
+            if (pendingOpenNowPlayingFromWidget) showNowPlaying()
+            return
+        }
+        val targetId = pendingWidgetTrackId
+        val targetUri = pendingWidgetTrackUri
+        val targetPath = pendingWidgetTrackPath
+
+        val active = eng.getCurrentTrack()
+        val alreadyMatched = active != null &&
+            LagukuPillWidgetProvider.WidgetSyncLogic.findMatchingTrackIndex(
+                listOf(active),
+                targetId,
+                targetUri,
+                targetPath
+            ) == 0
+
+        if (alreadyMatched) {
+            clearPendingWidgetTarget()
+            onTrackChanged(active)
+            onPlaybackStateChanged(eng.isPlaying())
+            showNowPlaying()
+            return
+        }
+
+        if (hasPendingWidgetTarget() &&
+            eng.playTrackByIdentity(targetId, targetUri, targetPath, startPlaying = eng.isPlaying())
+        ) {
+            clearPendingWidgetTarget()
+            showNowPlaying()
+            return
+        }
+
+        val pool = when {
+            cachedTracks.isNotEmpty() -> cachedTracks
+            rawScannedTracks.isNotEmpty() -> rawScannedTracks
+            else -> emptyList()
+        }
+        if (pool.isNotEmpty() && hasPendingWidgetTarget()) {
+            val matchedIdx = LagukuPillWidgetProvider.WidgetSyncLogic.findMatchingTrackIndex(
+                pool,
+                targetId,
+                targetUri,
+                targetPath
+            )
+            val fallbackIdx = if (matchedIdx < 0 && rawScannedTracks.isNotEmpty() && pool !== rawScannedTracks) {
+                LagukuPillWidgetProvider.WidgetSyncLogic.findMatchingTrackIndex(
+                    rawScannedTracks,
+                    targetId,
+                    targetUri,
+                    targetPath
+                )
+            } else {
+                -1
+            }
+            val resolvedList = if (matchedIdx >= 0) pool else if (fallbackIdx >= 0) rawScannedTracks else null
+            val resolvedIdx = if (matchedIdx >= 0) matchedIdx else fallbackIdx
+            if (resolvedList != null && resolvedIdx >= 0) {
+                clearPendingWidgetTarget()
+                currentActiveQueue = resolvedList
+                nowPlayingView.setQueueSnapshot(resolvedList)
+                val targetTrack = resolvedList[resolvedIdx]
+                eng.setQueue(resolvedList, resolvedIdx, startPlaying = false)
+                LagukuPillWidgetProvider.persistSnapshot(applicationContext, targetTrack, isPlaying = false, queueIndex = resolvedIdx)
+                showNowPlaying()
+                return
+            }
+            // Library already scanned and track not found; open player cleanly without hanging pending state
+            clearPendingWidgetTarget()
+            showNowPlaying()
+            return
+        }
+
+        if (pendingOpenNowPlayingFromWidget) {
             showNowPlaying()
         }
     }
@@ -1292,6 +1404,9 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
                 rawScannedTracks = scanned
                 userPlaylists = loadedPlaylists
                 refreshFilteredLibraryUi()
+                if (pendingOpenNowPlayingFromWidget || hasPendingWidgetTarget()) {
+                    resolvePendingWidgetTarget()
+                }
                 if (pendingShuffleAllFromShortcut && cachedTracks.isNotEmpty() && audioEngine != null) {
                     pendingShuffleAllFromShortcut = false
                     onShufflePlayAll(cachedTracks)

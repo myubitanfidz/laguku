@@ -24,6 +24,7 @@ import android.media.session.PlaybackState
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -258,6 +259,7 @@ class PlaybackService : Service(), AudioEngine.Listener {
         ContextCompat.registerReceiver(this, noisyReceiver, noisyFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
         audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
         refreshOutputRoute(reasonAdded = false, applyAutoPlay = false)
+        liveInstance = this
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -275,6 +277,10 @@ class PlaybackService : Service(), AudioEngine.Listener {
         }
         when (action) {
             ACTION_PLAY_PAUSE -> {
+                if (audioEngine.getQueue().isEmpty() && audioEngine.getCurrentTrack() == null) {
+                    handleColdStartPlaybackAction(action, intent)
+                    return START_NOT_STICKY
+                }
                 if (audioEngine.isPlaying()) {
                     resumeOnFocusGain = false
                     audioEngine.pause()
@@ -282,8 +288,20 @@ class PlaybackService : Service(), AudioEngine.Listener {
                     requestFocusAndPlay()
                 }
             }
-            ACTION_PREVIOUS -> audioEngine.previous()
-            ACTION_NEXT -> audioEngine.next()
+            ACTION_PREVIOUS -> {
+                if (audioEngine.getQueue().isEmpty() && audioEngine.getCurrentTrack() == null) {
+                    handleColdStartPlaybackAction(action, intent)
+                    return START_NOT_STICKY
+                }
+                audioEngine.previous()
+            }
+            ACTION_NEXT -> {
+                if (audioEngine.getQueue().isEmpty() && audioEngine.getCurrentTrack() == null) {
+                    handleColdStartPlaybackAction(action, intent)
+                    return START_NOT_STICKY
+                }
+                audioEngine.next()
+            }
             ACTION_REWIND_10 -> seekByMs(-10_000L)
             ACTION_FORWARD_10 -> seekByMs(10_000L)
             ACTION_MORNING_ALARM_TRIGGER -> {
@@ -308,14 +326,25 @@ class PlaybackService : Service(), AudioEngine.Listener {
             } else if (!audioEngine.isPlaying()) {
                 refreshNotification(currentTrack, false)
             }
+            syncWidgetWithCurrentState(currentTrack, audioEngine.isPlaying(), currentArtworkForTrack(currentTrack))
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        if (liveInstance === this) liveInstance = null
         mainHandler.removeCallbacks(clickFlushRunnable)
         flushListeningSession(saveResume = true)
         saveCurrentRouteProfile()
+        val lastTrack = audioEngine.getCurrentTrack()
+        if (lastTrack != null) {
+            LagukuPillWidgetProvider.persistSnapshot(
+                applicationContext,
+                lastTrack,
+                isPlaying = false,
+                queueIndex = audioEngine.getCurrentQueueIndex()
+            )
+        }
         runCatching { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback) }
         runCatching { unregisterReceiver(noisyReceiver) }
         abandonAudioFocus()
@@ -371,7 +400,7 @@ class PlaybackService : Service(), AudioEngine.Listener {
         loadArtworkAsync(track)
         updatePlaybackState(playing)
         refreshNotification(track, playing)
-        LagukuPillWidgetProvider.updateAllWidgets(applicationContext, track, playing, artwork)
+        syncWidgetWithCurrentState(track, playing, artwork)
     }
 
     override fun onPlaybackStateChanged(isPlaying: Boolean) {
@@ -390,12 +419,7 @@ class PlaybackService : Service(), AudioEngine.Listener {
         val track = audioEngine.getCurrentTrack()
         updatePlaybackState(isPlaying)
         refreshNotification(track, isPlaying)
-        LagukuPillWidgetProvider.updateAllWidgets(
-            applicationContext,
-            track,
-            isPlaying,
-            currentArtworkForTrack(track)
-        )
+        syncWidgetWithCurrentState(track, isPlaying, currentArtworkForTrack(track))
     }
 
     override fun onPositionUpdated(positionMs: Long, durationMs: Long) {
@@ -412,19 +436,100 @@ class PlaybackService : Service(), AudioEngine.Listener {
         if (badge == lastNotifiedQualityBadge) return
         lastNotifiedQualityBadge = badge
         val track = audioEngine.getCurrentTrack()?.copy(quality = quality)
-        LagukuPillWidgetProvider.updateAllWidgets(
-            applicationContext,
-            track,
-            audioEngine.isPlaying(),
-            currentArtworkForTrack(track)
-        )
+        syncWidgetWithCurrentState(track, audioEngine.isPlaying(), currentArtworkForTrack(track))
+    }
+
+    override fun onQueueChanged(queue: List<Track>) {
+        val track = audioEngine.getCurrentTrack() ?: return
+        syncWidgetWithCurrentState(track, audioEngine.isPlaying(), currentArtworkForTrack(track))
     }
 
     override fun onQueueCompleted() {
         abandonAudioFocus()
         updatePlaybackState(isPlaying = false, positionMs = 0L)
         stopForegroundCompat(removeNotification = true)
-        LagukuPillWidgetProvider.updateAllWidgets(applicationContext, null, false, null)
+        val lastTrack = audioEngine.getCurrentTrack()
+        syncWidgetWithCurrentState(lastTrack, false, currentArtworkForTrack(lastTrack))
+    }
+
+    private fun syncWidgetWithCurrentState(track: Track?, isPlaying: Boolean, artwork: Bitmap?) {
+        val queueIndex = audioEngine.getCurrentQueueIndex()
+        LagukuPillWidgetProvider.persistSnapshot(applicationContext, track, isPlaying, queueIndex)
+        LagukuPillWidgetProvider.updateAllWidgets(applicationContext, track, isPlaying, artwork, queueIndex)
+    }
+
+    private fun handleColdStartPlaybackAction(action: String, intent: Intent) {
+        val persisted = LagukuPillWidgetProvider.loadSnapshot(applicationContext)
+        val targetTrackId = intent.getLongExtra(LagukuPillWidgetProvider.EXTRA_WIDGET_TRACK_ID, persisted.trackId)
+        val targetTrackUri = intent.getStringExtra(LagukuPillWidgetProvider.EXTRA_WIDGET_TRACK_URI)
+            ?.takeIf { it.isNotBlank() } ?: persisted.trackUri
+        val targetFilePath = intent.getStringExtra(LagukuPillWidgetProvider.EXTRA_WIDGET_TRACK_PATH)
+            ?.takeIf { it.isNotBlank() } ?: persisted.filePath
+        val fallbackIndex = intent.getIntExtra(LagukuPillWidgetProvider.EXTRA_WIDGET_QUEUE_INDEX, persisted.queueIndex)
+
+        artworkExecutor.execute {
+            val musicRoot = resolveMusicRootDir()
+            var scanned = LibraryScanner.scanMediaStore(applicationContext)
+            if (scanned.isEmpty()) {
+                scanned = LibraryScanner.scanDirectory(musicRoot)
+            }
+            val minDur = if (stateStore.isMinDurationFilterEnabled()) 30_000L else 0L
+            val filtered = LibraryScanner.filterTracks(scanned, minDur, stateStore.getBlacklistedFolders())
+            var candidateTracks = if (filtered.isNotEmpty() &&
+                LagukuPillWidgetProvider.WidgetSyncLogic.findMatchingTrackIndex(
+                    filtered,
+                    targetTrackId,
+                    targetTrackUri,
+                    targetFilePath
+                ) >= 0
+            ) {
+                filtered
+            } else if (scanned.isNotEmpty()) {
+                scanned
+            } else {
+                filtered
+            }
+
+            if (candidateTracks.isEmpty()) {
+                val uriCandidate = targetTrackUri.takeIf { it.isNotBlank() }
+                    ?: targetFilePath.takeIf { it.isNotBlank() && File(it).isFile }?.let { File(it).toURI().toString() }
+                val single = uriCandidate?.let { raw ->
+                    runCatching {
+                        LibraryScanner.buildTrackFromUri(applicationContext, android.net.Uri.parse(raw), musicRoot)
+                    }.getOrNull()
+                }
+                if (single != null) {
+                    candidateTracks = listOf(single)
+                }
+            }
+
+            mainHandler.post {
+                if (candidateTracks.isEmpty()) {
+                    stopForegroundCompat(removeNotification = true)
+                    LagukuPillWidgetProvider.updateAllWidgets(applicationContext, null, false, null, -1)
+                    return@post
+                }
+                val targetIndex = LagukuPillWidgetProvider.WidgetSyncLogic.resolveColdStartTargetIndex(
+                    tracks = candidateTracks,
+                    action = action,
+                    trackId = targetTrackId,
+                    trackUri = targetTrackUri,
+                    filePath = targetFilePath,
+                    fallbackIndex = fallbackIndex
+                )
+                requestAudioFocus()
+                audioEngine.setQueue(candidateTracks, targetIndex, startPlaying = true)
+                val active = audioEngine.getCurrentTrack() ?: candidateTracks[targetIndex]
+                syncWidgetWithCurrentState(active, true, currentArtworkForTrack(active))
+            }
+        }
+    }
+
+    private fun resolveMusicRootDir(): File {
+        @Suppress("DEPRECATION")
+        return Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+            ?: Environment.getExternalStorageDirectory()
+            ?: filesDir
     }
 
     private fun requestFocusAndPlay() {
@@ -484,7 +589,7 @@ class PlaybackService : Service(), AudioEngine.Listener {
                 val playing = audioEngine.isPlaying()
                 updateMediaMetadata(track, bmp)
                 refreshNotification(track, playing)
-                LagukuPillWidgetProvider.updateAllWidgets(applicationContext, track, playing, bmp)
+                syncWidgetWithCurrentState(track, playing, bmp)
             } else {
                 bmp?.recycle()
             }
@@ -859,6 +964,28 @@ class PlaybackService : Service(), AudioEngine.Listener {
 
         const val CUSTOM_ACTION_REWIND_10 = "com.laguku.player.session.REWIND_10"
         const val CUSTOM_ACTION_FORWARD_10 = "com.laguku.player.session.FORWARD_10"
+
+        @Volatile
+        private var liveInstance: PlaybackService? = null
+
+        data class LiveWidgetState(
+            val track: Track?,
+            val isPlaying: Boolean,
+            val queueIndex: Int,
+            val artwork: Bitmap?
+        )
+
+        fun getLiveWidgetState(): LiveWidgetState? {
+            val svc = liveInstance ?: return null
+            val eng = runCatching { svc.audioEngine }.getOrNull() ?: return null
+            val track = eng.getCurrentTrack()
+            return LiveWidgetState(
+                track = track,
+                isPlaying = eng.isPlaying(),
+                queueIndex = eng.getCurrentQueueIndex(),
+                artwork = svc.currentArtworkForTrack(track)
+            )
+        }
 
         @Volatile
         var lastKnownTrackTitle: String? = null

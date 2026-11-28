@@ -1,13 +1,19 @@
 package com.laguku.player
 
+import com.laguku.player.model.AudioQualityInfo
+import com.laguku.player.model.Track
+import com.laguku.player.service.PlaybackService
 import com.laguku.player.widget.LagukuPillWidgetProvider
 import com.laguku.player.widget.LagukuPillWidgetProvider.BackdropBitmapCache
 import com.laguku.player.widget.LagukuPillWidgetProvider.BackdropCacheKey
 import com.laguku.player.widget.LagukuPillWidgetProvider.PinWidgetStatus
 import com.laguku.player.widget.LagukuPillWidgetProvider.WidgetLayoutMode
 import com.laguku.player.widget.LagukuPillWidgetProvider.WidgetOpticsMath
+import com.laguku.player.widget.LagukuPillWidgetProvider.WidgetPlaybackSnapshot
+import com.laguku.player.widget.LagukuPillWidgetProvider.WidgetSyncLogic
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -206,5 +212,166 @@ class WidgetPillTest {
         assertEquals(2, cache.size())
         assertEquals("bmp1", cache.get(k1))
         assertEquals("bmp3", cache.get(k3))
+    }
+
+    @Test
+    fun widgetSync_singleSourceOfTruthPrefersLiveServiceAndFormatsTitle() {
+        val persisted = WidgetPlaybackSnapshot(
+            trackId = 10L,
+            trackUri = "content://media/external/audio/media/10",
+            filePath = "/music/old.flac",
+            displayTitle = "Old Song",
+            artist = "Old Artist",
+            album = "Old Album",
+            qualityBadge = "FLAC • 16-bit • 44.1 kHz",
+            durationMs = 180_000L,
+            isPlaying = true,
+            queueIndex = 0
+        )
+        val liveTrack = Track(
+            id = 42L,
+            title = "01. Super Shy (Official Video)",
+            artist = "NewJeans - Topic",
+            album = "Get Up",
+            durationMs = 154_000L,
+            path = "/music/newjeans_super_shy.flac",
+            contentUri = "content://media/external/audio/media/42",
+            quality = AudioQualityInfo("FLAC", 24, 96000)
+        )
+
+        val liveResolved = WidgetSyncLogic.resolveAuthoritativeSnapshot(
+            liveTrack = liveTrack,
+            livePlaying = true,
+            liveQueueIndex = 3,
+            persisted = persisted
+        )
+        assertEquals(42L, liveResolved.trackId)
+        assertEquals("content://media/external/audio/media/42", liveResolved.trackUri)
+        assertEquals("/music/newjeans_super_shy.flac", liveResolved.filePath)
+        assertEquals("Super Shy", liveResolved.displayTitle)
+        assertEquals("NewJeans", liveResolved.artist)
+        assertEquals(154_000L, liveResolved.durationMs)
+        assertTrue(liveResolved.isPlaying)
+        assertEquals(3, liveResolved.queueIndex)
+
+        // When live service is dead (cold start), falls back to persisted snapshot with paused state
+        val coldResolved = WidgetSyncLogic.resolveAuthoritativeSnapshot(
+            liveTrack = null,
+            livePlaying = false,
+            liveQueueIndex = -1,
+            persisted = persisted
+        )
+        assertEquals(10L, coldResolved.trackId)
+        assertEquals("Old Song", coldResolved.displayTitle)
+        assertFalse("Cold-start snapshot must display paused until service resumes", coldResolved.isPlaying)
+    }
+
+    @Test
+    fun widgetSync_matchesTrackByIdUriOrPathEvenWhenQueueOrderShifts() {
+        val t1 = Track(id = 101L, title = "One", artist = "A", album = "Alb", path = "/m/1.mp3", contentUri = "content://audio/101")
+        val t2 = Track(id = 202L, title = "Two", artist = "B", album = "Alb", path = "/m/2.mp3", contentUri = "content://audio/202")
+        val t3 = Track(id = 303L, title = "Three", artist = "C", album = "Alb", path = "/m/3.mp3", contentUri = "content://audio/303")
+        val shiftedQueue = listOf(t3, t1, t2)
+
+        assertEquals(2, WidgetSyncLogic.findMatchingTrackIndex(shiftedQueue, trackId = 202L, trackUri = null, filePath = null))
+        assertEquals(1, WidgetSyncLogic.findMatchingTrackIndex(shiftedQueue, trackId = -1L, trackUri = "content://audio/101", filePath = null))
+        assertEquals(0, WidgetSyncLogic.findMatchingTrackIndex(shiftedQueue, trackId = -1L, trackUri = "", filePath = "/m/3.mp3"))
+        assertEquals(-1, WidgetSyncLogic.findMatchingTrackIndex(shiftedQueue, trackId = 999L, trackUri = "content://audio/999", filePath = "/m/missing.mp3"))
+    }
+
+    @Test
+    fun widgetColdStart_resolvesExactTrackForPlayNextAndPrevActions() {
+        val tracks = listOf(
+            Track(id = 1L, title = "First", artist = "A", album = "Alb", path = "/m/1.flac", contentUri = "content://a/1"),
+            Track(id = 2L, title = "Second", artist = "B", album = "Alb", path = "/m/2.flac", contentUri = "content://a/2"),
+            Track(id = 3L, title = "Third", artist = "C", album = "Alb", path = "/m/3.flac", contentUri = "content://a/3")
+        )
+
+        assertEquals(
+            1,
+            WidgetSyncLogic.resolveColdStartTargetIndex(
+                tracks = tracks,
+                action = PlaybackService.ACTION_PLAY_PAUSE,
+                trackId = 2L,
+                trackUri = "content://a/2",
+                filePath = "/m/2.flac",
+                fallbackIndex = 0
+            )
+        )
+        assertEquals(
+            2,
+            WidgetSyncLogic.resolveColdStartTargetIndex(
+                tracks = tracks,
+                action = PlaybackService.ACTION_NEXT,
+                trackId = 2L,
+                trackUri = "content://a/2",
+                filePath = "/m/2.flac",
+                fallbackIndex = 0
+            )
+        )
+        assertEquals(
+            0,
+            WidgetSyncLogic.resolveColdStartTargetIndex(
+                tracks = tracks,
+                action = PlaybackService.ACTION_NEXT,
+                trackId = 3L,
+                trackUri = "content://a/3",
+                filePath = "/m/3.flac",
+                fallbackIndex = 2
+            )
+        )
+        assertEquals(
+            2,
+            WidgetSyncLogic.resolveColdStartTargetIndex(
+                tracks = tracks,
+                action = PlaybackService.ACTION_PREVIOUS,
+                trackId = 1L,
+                trackUri = "content://a/1",
+                filePath = "/m/1.flac",
+                fallbackIndex = 0
+            )
+        )
+    }
+
+    @Test
+    fun widgetPendingIntents_useUniqueRequestCodesExplicitActionsAndImmutableFlags() {
+        val codes = setOf(
+            LagukuPillWidgetProvider.REQ_OPEN_PLAYER,
+            LagukuPillWidgetProvider.REQ_PREV,
+            LagukuPillWidgetProvider.REQ_PLAY_PAUSE,
+            LagukuPillWidgetProvider.REQ_NEXT,
+            LagukuPillWidgetProvider.REQ_PIN_WIDGET
+        )
+        assertEquals("Every widget PendingIntent action must use a unique requestCode", 5, codes.size)
+
+        assertEquals(
+            PlaybackService.ACTION_PLAY_PAUSE,
+            WidgetSyncLogic.resolveWidgetActionToServiceAction(LagukuPillWidgetProvider.ACTION_WIDGET_PLAY_PAUSE)
+        )
+        assertEquals(
+            PlaybackService.ACTION_NEXT,
+            WidgetSyncLogic.resolveWidgetActionToServiceAction(LagukuPillWidgetProvider.ACTION_WIDGET_NEXT)
+        )
+        assertEquals(
+            PlaybackService.ACTION_PREVIOUS,
+            WidgetSyncLogic.resolveWidgetActionToServiceAction(LagukuPillWidgetProvider.ACTION_WIDGET_PREV)
+        )
+        assertNull(WidgetSyncLogic.resolveWidgetActionToServiceAction("com.example.UNKNOWN"))
+
+        val providerSrc = resolveProjectFile("app/src/main/kotlin/com/laguku/player/widget/LagukuPillWidgetProvider.kt").readText()
+        assertTrue(providerSrc.contains("EXTRA_WIDGET_TRACK_ID"))
+        assertTrue(providerSrc.contains("EXTRA_WIDGET_TRACK_URI"))
+        assertTrue(providerSrc.contains("PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE"))
+        assertTrue(providerSrc.contains("PendingIntent.getBroadcast"))
+        assertFalse(
+            "Widget control buttons must route through explicit broadcast receiver instead of direct getForegroundService",
+            providerSrc.contains("PendingIntent.getForegroundService")
+        )
+        assertNotEquals(LagukuPillWidgetProvider.EXTRA_WIDGET_TRACK_ID, LagukuPillWidgetProvider.EXTRA_WIDGET_TRACK_URI)
+
+        val manifest = resolveProjectFile("app/src/main/AndroidManifest.xml").readText()
+        assertTrue(manifest.contains(LagukuPillWidgetProvider.ACTION_WIDGET_PLAY_PAUSE))
+        assertTrue(manifest.contains(LagukuPillWidgetProvider.ACTION_WIDGET_NEXT))
+        assertTrue(manifest.contains(LagukuPillWidgetProvider.ACTION_WIDGET_PREV))
     }
 }
