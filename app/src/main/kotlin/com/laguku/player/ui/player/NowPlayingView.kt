@@ -65,6 +65,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -973,7 +974,17 @@ class NowPlayingView(
     object AmbientMeshMath {
         const val MESH_CYCLE_SECONDS = 20f
         const val MIN_TEXT_CONTRAST_RATIO = 7.0
+        const val DIAGONAL_COVERAGE_MULTIPLIER = 1.15
         private const val TWO_PI = (2.0 * PI).toFloat()
+
+        /**
+         * Returns the square side length (in px) guaranteed to cover a [viewportW] x [viewportH]
+         * screen at every rotation angle 0..360° with headroom (1.15x diagonal).
+         */
+        fun computeRotatingLayerSidePx(viewportW: Int, viewportH: Int): Int {
+            if (viewportW <= 0 || viewportH <= 0) return 0
+            return ceil(hypot(viewportW.toDouble(), viewportH.toDouble()) * DIAGONAL_COVERAGE_MULTIPLIER).toInt()
+        }
 
         data class MeshPalette(
             val baseColor: Int,
@@ -1301,6 +1312,7 @@ class NowPlayingView(
     private var coverSwipePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private val modeSlideController = ModeSlideController()
     private var lastAppliedLyricsTopOffsetPx: Int = -1
+    private var reduceMotionFlag: Boolean = false
     private var lastMiniCoverTopYInContent: Float = 0f
     private var lastMiniCoverLeftXInContent: Float = 0f
 
@@ -1565,7 +1577,11 @@ class NowPlayingView(
     }
 
     fun setBackdropMicroTexture(bitmap: Bitmap?) {
-        ambientMeshView.setMicroTexture(bitmap)
+        ambientMeshView.setMicroTextures(bitmap, null)
+    }
+
+    fun setBackdropMicroTextures(baseBitmap: Bitmap?, featheredOverlayBitmap: Bitmap?) {
+        ambientMeshView.setMicroTextures(baseBitmap, featheredOverlayBitmap)
     }
 
     private fun readAnimatorDurationScale(): Float {
@@ -1580,7 +1596,7 @@ class NowPlayingView(
 
     private fun syncAnimationLifecycleGates() {
         val attached = isAttachedToWindow
-        val durationScale = readAnimatorDurationScale()
+        val durationScale = if (reduceMotionFlag) 0f else readAnimatorDurationScale()
         val meshActive = AmbientMeshMath.shouldAnimateAmbient(
             isPlaying = isPlayingState,
             isPlayerVisible = playerVisible,
@@ -1752,6 +1768,10 @@ class NowPlayingView(
     }
 
     fun setAccessibilityFlags(flags: LiquidGlassDrawable.AccessibilityFlags) {
+        if (reduceMotionFlag != flags.reduceMotion) {
+            reduceMotionFlag = flags.reduceMotion
+            syncAnimationLifecycleGates()
+        }
         collapseBtnGlass.setAccessibilityFlags(flags)
         returnPillGlass.setAccessibilityFlags(flags)
         lyricTunerPanelGlass.setAccessibilityFlags(flags)
@@ -4840,6 +4860,7 @@ class NowPlayingView(
 
     private class AmbientMeshBackdropView(context: Context) : FrameLayout(context) {
         private var meshPalette = AmbientMeshMath.defaultMeshPalette()
+        private var opaqueBaseColor: Int = (0xFF shl 24) or (CoverPaletteExtractor.defaultPalette().deepBackdrop and 0x00FFFFFF)
         private var veilAlpha: Float = AmbientMeshMath.computeAdaptiveVeilAlpha(
             meshPalette.averageLuminance,
             meshPalette.primaryBlob,
@@ -4855,8 +4876,10 @@ class NowPlayingView(
         private var lastFrameNs: Long = 0L
         private var choreographerRunning: Boolean = false
 
-        private var currentMicroTexture: Bitmap? = null
-        private var fallbackPaletteTexture: Bitmap? = null
+        private var currentBaseTexture: Bitmap? = null
+        private var currentOverlayTexture: Bitmap? = null
+        private var fallbackBaseTexture: Bitmap? = null
+        private var fallbackOverlayTexture: Bitmap? = null
         private val fallbackPixels = IntArray(64 * 64)
         private val fallbackCanvas = Canvas()
         private val fallbackBasePaint = Paint()
@@ -4865,22 +4888,12 @@ class NowPlayingView(
         private val fallbackBlobMatrices = Array(4) { Matrix() }
         private val fallbackScratch = FloatArray(3)
 
-        private val layerPrimary = ImageView(context).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            scaleX = 1.90f
-            scaleY = 1.90f
+        private val layerPrimary = BackdropLayerView(context).apply {
             alpha = 1f
-            setLayerType(LAYER_TYPE_HARDWARE, null)
-            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        private val layerSecondary = ImageView(context).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            scaleX = -2.10f
-            scaleY = 2.10f
-            alpha = 0.62f
+        private val layerSecondary = BackdropLayerView(context).apply {
+            alpha = 0.78f
             rotation = secondaryAngleDeg
-            setLayerType(LAYER_TYPE_HARDWARE, null)
-            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         private val scrimOverlayView = ScrimDitherOverlayView(context)
 
@@ -4897,7 +4910,7 @@ class NowPlayingView(
                 }
                 lastFrameNs = frameTimeNanos
 
-                primaryAngleDeg = (primaryAngleDeg + PRIMARY_DEG_PER_SEC * dtSec) % 360f
+                primaryAngleDeg = (primaryAngleDeg + PRIMARY_DEG_PER_SEC * dtSec + 360f) % 360f
                 secondaryAngleDeg = (secondaryAngleDeg + SECONDARY_DEG_PER_SEC * dtSec + 360f) % 360f
                 layerPrimary.rotation = primaryAngleDeg
                 layerSecondary.rotation = secondaryAngleDeg
@@ -4907,28 +4920,37 @@ class NowPlayingView(
         }
 
         init {
-            clipChildren = true
-            clipToPadding = true
-            addView(layerPrimary, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
-            addView(layerSecondary, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
+            clipChildren = false
+            clipToPadding = false
+            outlineProvider = ViewOutlineProvider.BOUNDS
+            clipToOutline = true
+            setBackgroundColor(opaqueBaseColor)
+            addView(layerPrimary, LayoutParams(LAYER_SURFACE_PX, LAYER_SURFACE_PX))
+            addView(layerSecondary, LayoutParams(LAYER_SURFACE_PX, LAYER_SURFACE_PX))
             addView(scrimOverlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
             setMeshPalette(meshPalette)
         }
 
-        fun setMicroTexture(bitmap: Bitmap?) {
-            val valid = bitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
-            val previousOwned = currentMicroTexture
-            currentMicroTexture = valid
-            if (valid != null) {
-                layerPrimary.setImageBitmap(valid)
-                layerSecondary.setImageBitmap(valid)
+        fun setMicroTextures(baseBitmap: Bitmap?, featheredOverlayBitmap: Bitmap?) {
+            val validBase = baseBitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+            val validOverlay = featheredOverlayBitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+            val prevBase = currentBaseTexture
+            val prevOverlay = currentOverlayTexture
+            currentBaseTexture = validBase
+            currentOverlayTexture = validOverlay
+
+            if (validBase != null) {
+                layerPrimary.setBitmap(validBase)
+                layerSecondary.setBitmap(validOverlay ?: ensureFallbackOverlay())
             } else {
-                val fb = ensureFallbackTexture()
-                layerPrimary.setImageBitmap(fb)
-                layerSecondary.setImageBitmap(fb)
+                layerPrimary.setBitmap(ensureFallbackBase())
+                layerSecondary.setBitmap(ensureFallbackOverlay())
             }
-            if (previousOwned != null && previousOwned !== valid && !previousOwned.isRecycled) {
-                previousOwned.recycle()
+            if (prevBase != null && prevBase !== validBase && prevBase !== validOverlay && !prevBase.isRecycled) {
+                prevBase.recycle()
+            }
+            if (prevOverlay != null && prevOverlay !== validOverlay && prevOverlay !== validBase && !prevOverlay.isRecycled) {
+                prevOverlay.recycle()
             }
         }
 
@@ -4937,16 +4959,22 @@ class NowPlayingView(
             if (accentGlowColor == opaque) return
             accentGlowColor = opaque
             rebuildBlobShader(3, opaque, 0x98)
-            if (currentMicroTexture == null) {
-                val fb = rebuildFallbackTexture()
-                layerPrimary.setImageBitmap(fb)
-                layerSecondary.setImageBitmap(fb)
+            if (currentBaseTexture == null || currentOverlayTexture == null) {
+                rebuildFallbackTextures()
+                if (currentBaseTexture == null) {
+                    layerPrimary.setBitmap(fallbackBaseTexture)
+                }
+                if (currentOverlayTexture == null) {
+                    layerSecondary.setBitmap(fallbackOverlayTexture)
+                }
             }
         }
 
         fun setMeshPalette(palette: AmbientMeshMath.MeshPalette) {
             meshPalette = palette
-            fallbackBasePaint.color = (0xFF shl 24) or (palette.baseColor and 0x00FFFFFF)
+            opaqueBaseColor = (0xFF shl 24) or (palette.baseColor and 0x00FFFFFF)
+            fallbackBasePaint.color = opaqueBaseColor
+            setBackgroundColor(if (amoledProgress >= 0.999f) 0xFF000000.toInt() else opaqueBaseColor)
             veilAlpha = AmbientMeshMath.computeAdaptiveVeilAlpha(
                 palette.averageLuminance,
                 palette.primaryBlob,
@@ -4958,10 +4986,14 @@ class NowPlayingView(
             rebuildBlobShader(1, palette.secondaryBlob, 0xC4)
             rebuildBlobShader(2, palette.tertiaryBlob, 0xB4)
             rebuildBlobShader(3, accentGlowColor, 0x98)
-            if (currentMicroTexture == null) {
-                val fb = rebuildFallbackTexture()
-                layerPrimary.setImageBitmap(fb)
-                layerSecondary.setImageBitmap(fb)
+            if (currentBaseTexture == null || currentOverlayTexture == null) {
+                rebuildFallbackTextures()
+                if (currentBaseTexture == null) {
+                    layerPrimary.setBitmap(fallbackBaseTexture)
+                }
+                if (currentOverlayTexture == null) {
+                    layerSecondary.setBitmap(fallbackOverlayTexture)
+                }
             }
         }
 
@@ -4981,20 +5013,33 @@ class NowPlayingView(
             fallbackBlobPaints[idx].shader = gradient
         }
 
-        private fun ensureFallbackTexture(): Bitmap {
-            val existing = fallbackPaletteTexture
+        private fun ensureFallbackBase(): Bitmap {
+            val existing = fallbackBaseTexture
             if (existing != null && !existing.isRecycled) return existing
-            return rebuildFallbackTexture()
+            rebuildFallbackTextures()
+            return fallbackBaseTexture!!
         }
 
-        private fun rebuildFallbackTexture(): Bitmap {
+        private fun ensureFallbackOverlay(): Bitmap {
+            val existing = fallbackOverlayTexture
+            if (existing != null && !existing.isRecycled) return existing
+            rebuildFallbackTextures()
+            return fallbackOverlayTexture!!
+        }
+
+        private fun rebuildFallbackTextures() {
             val size = 64
-            var bmp = fallbackPaletteTexture
-            if (bmp == null || bmp.isRecycled) {
-                bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-                fallbackPaletteTexture = bmp
+            var baseBmp = fallbackBaseTexture
+            if (baseBmp == null || baseBmp.isRecycled) {
+                baseBmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                fallbackBaseTexture = baseBmp
             }
-            fallbackCanvas.setBitmap(bmp)
+            var overlayBmp = fallbackOverlayTexture
+            if (overlayBmp == null || overlayBmp.isRecycled) {
+                overlayBmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                fallbackOverlayTexture = overlayBmp
+            }
+            fallbackCanvas.setBitmap(baseBmp)
             val s = size.toFloat()
             fallbackCanvas.drawRect(0f, 0f, s, s, fallbackBasePaint)
             for (i in 0 until 4) {
@@ -5008,11 +5053,18 @@ class NowPlayingView(
                 shader.setLocalMatrix(fallbackBlobMatrices[i])
                 fallbackCanvas.drawCircle(cx, cy, radius, fallbackBlobPaints[i])
             }
-            bmp.getPixels(fallbackPixels, 0, size, 0, 0, size, size)
-            val boosted = com.laguku.player.ui.glass.StackBlur.boostVibrancePixels(fallbackPixels, 1.5f)
-            val blurred = com.laguku.player.ui.glass.StackBlur.blurPixels(boosted, size, size, 10)
-            bmp.setPixels(blurred, 0, size, 0, 0, size, size)
-            return bmp
+            baseBmp.getPixels(fallbackPixels, 0, size, 0, 0, size, size)
+            val boosted = com.laguku.player.ui.glass.StackBlur.boostVibrancePixels(fallbackPixels, 1.55f)
+            val pass1 = com.laguku.player.ui.glass.StackBlur.blurPixels(boosted, size, size, 18)
+            val blurred = com.laguku.player.ui.glass.StackBlur.blurPixels(pass1, size, size, 14)
+            for (i in blurred.indices) {
+                blurred[i] = (0xFF shl 24) or (blurred[i] and 0x00FFFFFF)
+            }
+            baseBmp.setPixels(blurred, 0, size, 0, 0, size, size)
+            val feathered = com.laguku.player.ui.glass.StackBlur.applyRadialAlphaFeather(blurred, size)
+            overlayBmp.setPixels(feathered, 0, size, 0, 0, size, size)
+            layerPrimary.invalidate()
+            layerSecondary.invalidate()
         }
 
         fun setAmoledProgress(progress: Float) {
@@ -5020,6 +5072,7 @@ class NowPlayingView(
             if (amoledProgress == clamped) return
             amoledProgress = clamped
             val hideLayers = clamped >= 0.999f
+            setBackgroundColor(if (hideLayers) 0xFF000000.toInt() else opaqueBaseColor)
             val vis = if (hideLayers) GONE else VISIBLE
             if (layerPrimary.visibility != vis) {
                 layerPrimary.visibility = vis
@@ -5035,24 +5088,48 @@ class NowPlayingView(
             updateLoopState()
         }
 
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-            super.onSizeChanged(w, h, oldw, oldh)
-            if (w <= 0 || h <= 0) return
-            val squareSide = max(w, h)
-            updateLayerBounds(layerPrimary, squareSide)
-            updateLayerBounds(layerSecondary, squareSide)
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val w = MeasureSpec.getSize(widthMeasureSpec).coerceAtLeast(0)
+            val h = MeasureSpec.getSize(heightMeasureSpec).coerceAtLeast(0)
+            setMeasuredDimension(
+                resolveSize(w, widthMeasureSpec),
+                resolveSize(h, heightMeasureSpec)
+            )
+            val surfaceSpec = MeasureSpec.makeMeasureSpec(LAYER_SURFACE_PX, MeasureSpec.EXACTLY)
+            layerPrimary.measure(surfaceSpec, surfaceSpec)
+            layerSecondary.measure(surfaceSpec, surfaceSpec)
+            scrimOverlayView.measure(
+                MeasureSpec.makeMeasureSpec(measuredWidth, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(measuredHeight, MeasureSpec.EXACTLY)
+            )
         }
 
-        private fun updateLayerBounds(view: ImageView, side: Int) {
-            val lp = view.layoutParams as? LayoutParams ?: return
-            if (lp.width != side || lp.height != side) {
-                lp.width = side
-                lp.height = side
-                lp.gravity = Gravity.CENTER
-                view.layoutParams = lp
-            }
-            view.pivotX = side * 0.5f
-            view.pivotY = side * 0.5f
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            val w = right - left
+            val h = bottom - top
+            if (w <= 0 || h <= 0) return
+
+            val baseSidePx = AmbientMeshMath.computeRotatingLayerSidePx(w, h)
+            val overlaySidePx = ceil(baseSidePx * 1.06).toInt()
+            val halfSurface = LAYER_SURFACE_PX / 2
+            val cx = w / 2
+            val cy = h / 2
+
+            layerPrimary.layout(cx - halfSurface, cy - halfSurface, cx + halfSurface, cy + halfSurface)
+            layerPrimary.pivotX = LAYER_SURFACE_PX * 0.5f
+            layerPrimary.pivotY = LAYER_SURFACE_PX * 0.5f
+            val baseScale = (baseSidePx.toFloat() / LAYER_SURFACE_PX).coerceAtLeast(1f)
+            layerPrimary.scaleX = baseScale
+            layerPrimary.scaleY = baseScale
+
+            layerSecondary.layout(cx - halfSurface, cy - halfSurface, cx + halfSurface, cy + halfSurface)
+            layerSecondary.pivotX = LAYER_SURFACE_PX * 0.5f
+            layerSecondary.pivotY = LAYER_SURFACE_PX * 0.5f
+            val overlayScale = (overlaySidePx.toFloat() / LAYER_SURFACE_PX).coerceAtLeast(1f)
+            layerSecondary.scaleX = -overlayScale
+            layerSecondary.scaleY = overlayScale
+
+            scrimOverlayView.layout(0, 0, w, h)
         }
 
         override fun onAttachedToWindow() {
@@ -5068,12 +5145,16 @@ class NowPlayingView(
         override fun onDetachedFromWindow() {
             animationActive = false
             stopRotationLoop()
-            layerPrimary.setImageBitmap(null)
-            layerSecondary.setImageBitmap(null)
-            currentMicroTexture?.takeIf { !it.isRecycled }?.recycle()
-            currentMicroTexture = null
-            fallbackPaletteTexture?.takeIf { !it.isRecycled }?.recycle()
-            fallbackPaletteTexture = null
+            layerPrimary.setBitmap(null)
+            layerSecondary.setBitmap(null)
+            currentBaseTexture?.takeIf { !it.isRecycled }?.recycle()
+            currentBaseTexture = null
+            currentOverlayTexture?.takeIf { !it.isRecycled }?.recycle()
+            currentOverlayTexture = null
+            fallbackBaseTexture?.takeIf { !it.isRecycled }?.recycle()
+            fallbackBaseTexture = null
+            fallbackOverlayTexture?.takeIf { !it.isRecycled }?.recycle()
+            fallbackOverlayTexture = null
             super.onDetachedFromWindow()
         }
 
@@ -5105,6 +5186,37 @@ class NowPlayingView(
                 runCatching { Choreographer.getInstance().removeFrameCallback(frameCallback) }
                 choreographerRunning = false
                 lastFrameNs = 0L
+            }
+        }
+
+        private class BackdropLayerView(context: Context) : View(context) {
+            private var layerBitmap: Bitmap? = null
+            private val dstRect = RectF()
+            private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                isFilterBitmap = true
+            }
+
+            init {
+                isClickable = false
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+                setLayerType(LAYER_TYPE_HARDWARE, null)
+            }
+
+            fun setBitmap(bitmap: Bitmap?) {
+                layerBitmap = bitmap?.takeIf { !it.isRecycled }
+                invalidate()
+            }
+
+            override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                super.onSizeChanged(w, h, oldw, oldh)
+                dstRect.set(0f, 0f, w.toFloat(), h.toFloat())
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                val bmp = layerBitmap ?: return
+                if (!bmp.isRecycled && dstRect.width() > 0f && dstRect.height() > 0f) {
+                    canvas.drawBitmap(bmp, null, dstRect, bitmapPaint)
+                }
             }
         }
 
@@ -5208,8 +5320,9 @@ class NowPlayingView(
         }
 
         private companion object {
-            const val PRIMARY_DEG_PER_SEC = 7.2f // 50s per revolution
-            const val SECONDARY_DEG_PER_SEC = -6.0f // 60s per counter-revolution
+            const val LAYER_SURFACE_PX = 128
+            const val PRIMARY_DEG_PER_SEC = -7.2f // 50s counter-clockwise per revolution
+            const val SECONDARY_DEG_PER_SEC = 6.0f // 60s clockwise per revolution
         }
     }
 

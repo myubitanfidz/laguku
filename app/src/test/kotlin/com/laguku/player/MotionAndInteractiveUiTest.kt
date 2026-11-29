@@ -1521,4 +1521,35 @@ class MotionAndInteractiveUiTest {
         assertTrue(stageMethod.contains("showCover || showAura"))
         assertTrue(stageMethod.contains("coverAuraView.visibility"))
     }
+
+    @Test
+    fun ambientBackdropDiagonalCoverage_exceedsViewportDiagonalAcrossPortraitAndLandscape() {
+        val viewports = listOf(
+            1080 to 2340, // Redmi 9 (~19.5:9 / 20:9 portrait)
+            720 to 1600,
+            1440 to 3120,
+            2340 to 1080,
+            1080 to 1080
+        )
+        for ((w, h) in viewports) {
+            val diag = kotlin.math.hypot(w.toDouble(), h.toDouble())
+            val side = NowPlayingView.AmbientMeshMath.computeRotatingLayerSidePx(w, h)
+            assertTrue("Side ($side) for ${w}x${h} must be >= diagonal ($diag)", side >= diag)
+            assertTrue(
+                "Side ($side) for ${w}x${h} must include 15% headroom",
+                side >= kotlin.math.ceil(diag * 1.15).toInt()
+            )
+        }
+        assertEquals(0, NowPlayingView.AmbientMeshMath.computeRotatingLayerSidePx(0, 2340))
+        assertEquals(0, NowPlayingView.AmbientMeshMath.computeRotatingLayerSidePx(1080, -1))
+
+        val npSource = File("src/main/kotlin/com/laguku/player/ui/player/NowPlayingView.kt").readText()
+        val meshBlock = npSource.substringAfter("private class AmbientMeshBackdropView").substringBefore("private class DiscCenterOverlayView")
+        assertTrue(meshBlock.contains("computeRotatingLayerSidePx(w, h)"))
+        assertTrue(meshBlock.contains("FILTER_BITMAP_FLAG"))
+        assertTrue(meshBlock.contains("applyRadialAlphaFeather"))
+        assertTrue(meshBlock.contains("setBackgroundColor(opaqueBaseColor)"))
+        assertTrue(meshBlock.contains("clipToOutline = true"))
+        assertTrue(npSource.contains("reduceMotionFlag"))
+    }
 }

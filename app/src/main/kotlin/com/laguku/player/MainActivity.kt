@@ -1311,7 +1311,7 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
                 CoverPaletteExtractor.defaultPalette(),
                 null,
                 NowPlayingView.AmbientMeshMath.defaultMeshPalette(),
-                backdropMicro = null
+                backdropPair = null
             )
             nowPlayingView.setLyrics(LrcParser.parse(""))
             return
@@ -1332,20 +1332,20 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             val microBitmap = StackBlur.decodeMicroCover(artBytes, targetSize = 64)
             val palette: CoverPalette
             val meshPalette: NowPlayingView.AmbientMeshMath.MeshPalette
-            val backdropMicro: Bitmap?
+            val backdropPair: StackBlur.MicroBackdropPair?
             if (microBitmap != null) {
                 palette = CoverPaletteExtractor.extract(microBitmap)
                 val microPixels = IntArray(microBitmap.width * microBitmap.height)
                 microBitmap.getPixels(microPixels, 0, microBitmap.width, 0, 0, microBitmap.width, microBitmap.height)
                 meshPalette = NowPlayingView.AmbientMeshMath.extractMeshPaletteFromPixels(microPixels)
-                backdropMicro = StackBlur.createVibrantMicroBackdrop(microBitmap, vibranceFactor = 1.6f, radius = 10)
+                backdropPair = StackBlur.createVibrantMicroBackdropPair(microBitmap, vibranceFactor = 1.6f)
                 if (!microBitmap.isRecycled) {
                     microBitmap.recycle()
                 }
             } else {
                 palette = CoverPaletteExtractor.defaultPalette()
                 meshPalette = NowPlayingView.AmbientMeshMath.defaultMeshPalette()
-                backdropMicro = null
+                backdropPair = null
             }
             val displayCover = if (artBytes != null) {
                 StackBlur.decodeMicroCover(artBytes, targetSize = 512)
@@ -1356,13 +1356,14 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             runOnUiThread {
                 if (isDestroyed || artworkToken.get() != token) {
                     displayCover?.recycle()
-                    backdropMicro?.recycle()
+                    backdropPair?.base?.recycle()
+                    backdropPair?.featheredOverlay?.recycle()
                     return@runOnUiThread
                 }
                 lastLoadedTrackPath = trackPath
                 lastDisplayCover = displayCover
                 nowPlayingView.setLyrics(parsedLyrics)
-                applyPaletteAndBackdrop(palette, displayCover, meshPalette, backdropMicro)
+                applyPaletteAndBackdrop(palette, displayCover, meshPalette, backdropPair)
                 libraryView.updateMiniPlayer(track, audioEngine?.isPlaying() == true, displayCover)
             }
         }
@@ -1372,7 +1373,7 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         palette: CoverPalette,
         displayCover: Bitmap?,
         meshPalette: NowPlayingView.AmbientMeshMath.MeshPalette = NowPlayingView.AmbientMeshMath.fromCoverPalette(palette),
-        backdropMicro: Bitmap? = null
+        backdropPair: StackBlur.MicroBackdropPair? = null
     ) {
         val previousBackdropColor = currentPalette.deepBackdrop
         currentPalette = palette
@@ -1383,7 +1384,7 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         }
         nowPlayingView.setPalette(palette)
         nowPlayingView.setAmbientMeshPalette(meshPalette)
-        nowPlayingView.setBackdropMicroTexture(backdropMicro)
+        nowPlayingView.setBackdropMicroTextures(backdropPair?.base, backdropPair?.featheredOverlay)
         nowPlayingView.setCoverArtwork(displayCover)
         libraryView.setPalette(palette)
         audioLabSheet?.setPalette(palette)

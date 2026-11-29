@@ -3,17 +3,28 @@ package com.laguku.player.ui.glass
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Fast 2-pass StackBlur for 64x64 adaptive backdrop generation and memory-safe micro cover decoding.
+ * Fast multi-pass StackBlur for 64x64 adaptive backdrop generation, smoothstep radial alpha
+ * feathering, and memory-safe micro cover decoding.
  */
 object StackBlur {
 
     private const val DEFAULT_RADIUS = 12
-    private const val DEFAULT_MICRO_BLUR_RADIUS = 10
+    private const val DEFAULT_MICRO_BLUR_RADIUS = 18
+    private const val MICRO_BLUR_PASS_1_RADIUS = 18
+    private const val MICRO_BLUR_PASS_2_RADIUS = 14
+    private const val RADIAL_FEATHER_INNER_RATIO = 0.08f
+    private const val RADIAL_FEATHER_OUTER_RATIO = 0.48f
     private const val MAX_RADIUS = 64
     private const val BACKDROP_SIZE = 64
+
+    data class MicroBackdropPair(
+        val base: Bitmap,
+        val featheredOverlay: Bitmap
+    )
 
     // #7A080A0F scrim overlay constants (alpha = 0x7A = 122)
     private const val SCRIM_ALPHA = 0x7A
@@ -21,6 +32,45 @@ object StackBlur {
     private const val SCRIM_R = 0x08
     private const val SCRIM_G = 0x0A
     private const val SCRIM_B = 0x0F
+
+    /**
+     * Pure JVM smoothstep radial alpha feathering helper in [0..255].
+     * Guarantees alpha == 255 at the center and alpha == 0 on or before 0.48 * size
+     * so rotating square overlays never expose straight geometric edges or corners.
+     */
+    fun computeRadialFeatherAlpha(x: Int, y: Int, size: Int): Int {
+        if (size <= 1 || x < 0 || y < 0 || x >= size || y >= size) return 0
+        val center = (size - 1) * 0.5f
+        val outerRadius = minOf(RADIAL_FEATHER_OUTER_RATIO * size, center - 0.5f).coerceAtLeast(0.5f)
+        val innerRadius = (RADIAL_FEATHER_INNER_RATIO * size).coerceAtMost(outerRadius * 0.5f)
+        val dist = hypot((x - center).toDouble(), (y - center).toDouble()).toFloat()
+        if (dist >= outerRadius) return 0
+        if (dist <= innerRadius) return 255
+        val t = ((dist - innerRadius) / (outerRadius - innerRadius)).coerceIn(0f, 1f)
+        val smooth = 1f - t * t * (3f - 2f * t)
+        return (smooth * 255f).roundToInt().coerceIn(0, 255)
+    }
+
+    /**
+     * Applies smoothstep radial alpha feathering over a square [size]x[size] ARGB buffer.
+     * Border pixels and corners always resolve to 0x00000000 to avoid GPU bilinear edge seams.
+     */
+    fun applyRadialAlphaFeather(pixels: IntArray, size: Int): IntArray {
+        if (size <= 0 || pixels.size < size * size) return pixels.copyOf()
+        val out = IntArray(pixels.size)
+        for (y in 0 until size) {
+            val rowOffset = y * size
+            for (x in 0 until size) {
+                val idx = rowOffset + x
+                val px = pixels[idx]
+                val feather = computeRadialFeatherAlpha(x, y, size)
+                val origA = (px ushr 24) and 0xFF
+                val outA = (origA * feather) / 255
+                out[idx] = if (outA <= 0) 0 else (outA shl 24) or (px and 0x00FFFFFF)
+            }
+        }
+        return out
+    }
 
     /**
      * Pure JVM saturation/vibrance booster operating on ARGB [pixels] relative to Rec.709 luminance.
@@ -347,13 +397,66 @@ object StackBlur {
 
     /**
      * Produces a luminous 64x64 micro-texture (~16 KB) from [source] by boosting color vibrance
-     * BEFORE applying smooth [blurPixels], without baking a dark scrim so GPU layers stay vivid.
+     * BEFORE applying multi-pass [blurPixels], without baking a dark scrim so GPU layers stay vivid.
      */
     fun createVibrantMicroBackdrop(
         source: Bitmap,
         vibranceFactor: Float = 1.6f,
         radius: Int = DEFAULT_MICRO_BLUR_RADIUS
     ): Bitmap? {
+        val pixels = extractVibrantBlurredPixels(
+            source = source,
+            vibranceFactor = vibranceFactor,
+            primaryRadius = radius,
+            secondaryRadius = (radius * 0.78f).roundToInt().coerceAtLeast(6)
+        ) ?: return null
+        return Bitmap.createBitmap(
+            pixels,
+            BACKDROP_SIZE,
+            BACKDROP_SIZE,
+            Bitmap.Config.ARGB_8888
+        )
+    }
+
+    /**
+     * Produces a matching pair of 64x64 multi-pass blurred micro-textures:
+     * - [MicroBackdropPair.base]: opaque rotating base layer
+     * - [MicroBackdropPair.featheredOverlay]: radially feathered (smoothstep -> 0 at 0.48*size) overlay
+     */
+    fun createVibrantMicroBackdropPair(
+        source: Bitmap,
+        vibranceFactor: Float = 1.6f,
+        primaryRadius: Int = MICRO_BLUR_PASS_1_RADIUS,
+        secondaryRadius: Int = MICRO_BLUR_PASS_2_RADIUS
+    ): MicroBackdropPair? {
+        val basePixels = extractVibrantBlurredPixels(
+            source = source,
+            vibranceFactor = vibranceFactor,
+            primaryRadius = primaryRadius,
+            secondaryRadius = secondaryRadius
+        ) ?: return null
+        val featheredPixels = applyRadialAlphaFeather(basePixels, BACKDROP_SIZE)
+        val baseBitmap = Bitmap.createBitmap(
+            basePixels,
+            BACKDROP_SIZE,
+            BACKDROP_SIZE,
+            Bitmap.Config.ARGB_8888
+        )
+        val overlayBitmap = Bitmap.createBitmap(
+            featheredPixels,
+            BACKDROP_SIZE,
+            BACKDROP_SIZE,
+            Bitmap.Config.ARGB_8888
+        )
+        return MicroBackdropPair(base = baseBitmap, featheredOverlay = overlayBitmap)
+    }
+
+    private fun extractVibrantBlurredPixels(
+        source: Bitmap,
+        vibranceFactor: Float,
+        primaryRadius: Int,
+        secondaryRadius: Int
+    ): IntArray? {
         if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
         val scaled = if (source.width == BACKDROP_SIZE &&
             source.height == BACKDROP_SIZE &&
@@ -369,16 +472,12 @@ object StackBlur {
             scaled.recycle()
         }
         val vibrant = boostVibrancePixels(pixels, vibranceFactor)
-        val blurred = blurPixels(vibrant, BACKDROP_SIZE, BACKDROP_SIZE, radius)
+        val pass1 = blurPixels(vibrant, BACKDROP_SIZE, BACKDROP_SIZE, primaryRadius)
+        val blurred = blurPixels(pass1, BACKDROP_SIZE, BACKDROP_SIZE, secondaryRadius)
         for (i in blurred.indices) {
             blurred[i] = (0xFF shl 24) or (blurred[i] and 0x00FFFFFF)
         }
-        return Bitmap.createBitmap(
-            blurred,
-            BACKDROP_SIZE,
-            BACKDROP_SIZE,
-            Bitmap.Config.ARGB_8888
-        )
+        return blurred
     }
 
     /**

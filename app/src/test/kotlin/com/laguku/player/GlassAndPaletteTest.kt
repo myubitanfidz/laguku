@@ -79,6 +79,43 @@ class GlassAndPaletteTest {
     }
 
     @Test
+    fun radialAlphaFeather_preservesCenterAndZeroesEdgesAndCorners() {
+        for (size in listOf(48, 64)) {
+            val center = size / 2
+            assertEquals(255, StackBlur.computeRadialFeatherAlpha(center, center, size))
+
+            // Corners and edge midpoints must strictly have alpha == 0
+            assertEquals(0, StackBlur.computeRadialFeatherAlpha(0, 0, size))
+            assertEquals(0, StackBlur.computeRadialFeatherAlpha(size - 1, 0, size))
+            assertEquals(0, StackBlur.computeRadialFeatherAlpha(0, size - 1, size))
+            assertEquals(0, StackBlur.computeRadialFeatherAlpha(size - 1, size - 1, size))
+            assertEquals(0, StackBlur.computeRadialFeatherAlpha(0, center, size))
+            assertEquals(0, StackBlur.computeRadialFeatherAlpha(size - 1, center, size))
+            assertEquals(0, StackBlur.computeRadialFeatherAlpha(center, 0, size))
+            assertEquals(0, StackBlur.computeRadialFeatherAlpha(center, size - 1, size))
+
+            val solid = IntArray(size * size) { 0xFFCC4422.toInt() }
+            val feathered = StackBlur.applyRadialAlphaFeather(solid, size)
+            assertEquals(0xFF, (feathered[center * size + center] ushr 24) and 0xFF)
+
+            for (i in 0 until size) {
+                assertEquals(0, (feathered[i] ushr 24) and 0xFF)
+                assertEquals(0, (feathered[(size - 1) * size + i] ushr 24) and 0xFF)
+                assertEquals(0, (feathered[i * size] ushr 24) and 0xFF)
+                assertEquals(0, (feathered[i * size + (size - 1)] ushr 24) and 0xFF)
+            }
+
+            // Center-to-edge radial falloff is monotonically non-increasing
+            var prevAlpha = 255
+            for (x in center until size) {
+                val a = (feathered[center * size + x] ushr 24) and 0xFF
+                assertTrue("Expected monotonic feather at x=$x: $a <= $prevAlpha", a <= prevAlpha)
+                prevAlpha = a
+            }
+        }
+    }
+
+    @Test
     fun coverPalette_extractsDistinctColorsFromSyntheticBuffers() {
         val width = 32
         val height = 32
