@@ -21,7 +21,6 @@
     <string name="unknown_album">Album Tidak Diketahui</string>
 
     <!-- Controls & Accessibility -->
-    <string name="cd_back">Kembali</string>
     <string name="cd_play_pause">Putar atau Jeda</string>
     <string name="cd_previous">Sebelumnya</string>
     <string name="cd_next">Berikutnya</string>

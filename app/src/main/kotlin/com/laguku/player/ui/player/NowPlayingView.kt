@@ -30,6 +30,7 @@ import android.view.GestureDetector
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -757,6 +758,143 @@ class NowPlayingView(
         }
     }
 
+    /**
+     * Pure JVM-testable 1:1 vertical swipe-down-to-dismiss controller for Now Playing.
+     * Tracks a single pointer, guards horizontal/upward drags and blocked UI zones,
+     * and evaluates commit thresholds via [SpringAnimatorHelper.SwipeDismissMath].
+     */
+    class SwipeDownDismissController {
+        enum class State { IDLE, TRACKING_CANDIDATE, DRAGGING, REJECTED }
+
+        data class ReleaseDecision(
+            val shouldDismiss: Boolean,
+            val wasDragging: Boolean,
+            val velocityYPxPerSec: Float
+        )
+
+        var state: State = State.IDLE
+            private set
+        var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
+            private set
+        var translationY: Float = 0f
+            private set
+
+        private var downX: Float = 0f
+        private var downY: Float = 0f
+        private var startTranslationY: Float = 0f
+
+        val isDragging: Boolean
+            get() = state == State.DRAGGING
+
+        fun onDown(
+            pointerId: Int,
+            rawX: Float,
+            rawY: Float,
+            eligible: Boolean,
+            currentTranslationY: Float = 0f
+        ) {
+            if (activePointerId != MotionEvent.INVALID_POINTER_ID) return
+            activePointerId = pointerId
+            downX = rawX
+            downY = rawY
+            startTranslationY = currentTranslationY.coerceAtLeast(0f)
+            translationY = startTranslationY
+            state = if (eligible) State.TRACKING_CANDIDATE else State.REJECTED
+        }
+
+        fun onMove(
+            pointerId: Int,
+            rawX: Float,
+            rawY: Float,
+            touchSlopPx: Float
+        ): Boolean {
+            if (pointerId != activePointerId) return false
+            if (state == State.IDLE || state == State.REJECTED) return false
+
+            val dx = rawX - downX
+            val dy = rawY - downY
+
+            if (state == State.TRACKING_CANDIDATE) {
+                val absDx = abs(dx)
+                val absDy = abs(dy)
+                if (dy > touchSlopPx && dy > absDx * HORIZONTAL_RATIO_GUARD) {
+                    state = State.DRAGGING
+                } else if ((absDx > touchSlopPx && absDx >= absDy) || (dy < -touchSlopPx && absDy > absDx)) {
+                    state = State.REJECTED
+                    return false
+                } else {
+                    return false
+                }
+            }
+
+            if (state == State.DRAGGING) {
+                translationY = (startTranslationY + dy).coerceAtLeast(0f)
+                return true
+            }
+            return false
+        }
+
+        fun onRelease(
+            pointerId: Int,
+            velocityYPxPerSec: Float,
+            containerHeightPx: Float,
+            isCancel: Boolean
+        ): ReleaseDecision {
+            if (pointerId != activePointerId) {
+                return ReleaseDecision(shouldDismiss = false, wasDragging = false, velocityYPxPerSec = 0f)
+            }
+            val wasDrag = state == State.DRAGGING
+            val finalDy = translationY
+            val thresholdPx = containerHeightPx * DISMISS_HEIGHT_FRACTION
+            val dismiss = !isCancel &&
+                wasDrag &&
+                thresholdPx > 0f &&
+                SpringAnimatorHelper.SwipeDismissMath.shouldDismissWithMomentum(
+                    dragDyPx = finalDy,
+                    velocityYPxPerSec = velocityYPxPerSec,
+                    thresholdPx = thresholdPx
+                )
+            reset()
+            return ReleaseDecision(
+                shouldDismiss = dismiss,
+                wasDragging = wasDrag,
+                velocityYPxPerSec = if (isCancel) 0f else velocityYPxPerSec
+            )
+        }
+
+        fun reset() {
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            state = State.IDLE
+            translationY = 0f
+            startTranslationY = 0f
+            downX = 0f
+            downY = 0f
+        }
+
+        companion object {
+            const val DISMISS_HEIGHT_FRACTION = 0.22f
+            const val HORIZONTAL_RATIO_GUARD = 1.25f
+
+            fun isZoneEligible(
+                isModalOpen: Boolean,
+                isZenMode: Boolean,
+                localDownY: Float,
+                topInsetPx: Float,
+                isLyricsMode: Boolean,
+                inBlockedControl: Boolean,
+                inBottomDock: Boolean,
+                inLyricsList: Boolean,
+                lyricsCanScrollUp: Boolean
+            ): Boolean {
+                if (isModalOpen || isZenMode) return false
+                if (localDownY < topInsetPx) return false
+                if (inBlockedControl || inBottomDock) return false
+                if (isLyricsMode && inLyricsList && lyricsCanScrollUp) return false
+                return true
+            }
+        }
+    }
+
     object LyricsHeaderLayoutMath {
         const val HEADER_TOP_GAP_DP = 8f
         const val MINI_COVER_SIZE_DP = LyricsMorphSpec.MINI_COVER_SIZE_DP
@@ -1260,9 +1398,11 @@ class NowPlayingView(
     var onClearAbLoop: (() -> Unit)? = null
     var onVocalTempoSelected: ((Float) -> Unit)? = null
     var onSleepTimerUpdated: ((Long) -> Unit)? = null
+    var onSwipeDismissActiveChanged: ((Boolean) -> Unit)? = null
 
     private val density = resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private val maxFlingVelocityPxPerSec = ViewConfiguration.get(context).scaledMaximumFlingVelocity.toFloat()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val favoritePaths = HashSet(prefs.getStringSet(KEY_FAVORITES, emptySet()).orEmpty())
@@ -1311,6 +1451,9 @@ class NowPlayingView(
     private val coverSwipeMaxOffsetPx: Float = HorizontalSwipeCommitController.MAX_SWIPE_OFFSET_DP * density
     private var coverSwipePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private val modeSlideController = ModeSlideController()
+    private val swipeDismissController = SwipeDownDismissController()
+    private var swipeVelocityTracker: VelocityTracker? = null
+    private var swipeDismissDragNotified: Boolean = false
     private var lastAppliedLyricsTopOffsetPx: Int = -1
     private var reduceMotionFlag: Boolean = false
     private var lastMiniCoverTopYInContent: Float = 0f
@@ -1332,8 +1475,6 @@ class NowPlayingView(
     // Top 50% Display-Only Area (+ top-right utility trigger & passive popover info block)
     private val topDisplayZone = LinearLayout(context)
     private val topHeaderFrame = FrameLayout(context)
-    private val collapseBtn = ImageButton(context)
-    private val collapseBtnGlass = LiquidGlassDrawable(context, 22f, rimWidthDp = MetadataGlassSpec.RIM_WIDTH_DP)
     private val popoverTrackInfoBlock = LinearLayout(context)
     private val albumTitleView = TextView(context)
     private val qualityBadgeRow = LinearLayout(context)
@@ -1539,11 +1680,18 @@ class NowPlayingView(
         vinylDiscView.setHostActive(active)
         if (!active) {
             modeSlideController.reset()
+            swipeDismissController.reset()
+            swipeVelocityTracker?.clear()
             coverSwipePointerId = MotionEvent.INVALID_POINTER_ID
             modeScrubPill.cancelActiveInteractions()
             seekWaveformView.cancelActiveAnimations()
             SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
             SpringAnimatorHelper.cancelSpring(this, CHANNEL_LYRICS_FULLSCREEN)
+            SpringAnimatorHelper.cancelSpring(this, CHANNEL_SWIPE_DISMISS)
+            if (translationY != 0f) {
+                translationY = 0f
+            }
+            notifySwipeDismissDragActive(false)
             SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
             utilityTrigger.alpha = 1f
             utilityTriggerIcon.alpha = 1f
@@ -1723,7 +1871,6 @@ class NowPlayingView(
         amoledProgress = progress.coerceIn(0f, 1f)
         ambientMeshView.setAmoledProgress(amoledProgress)
         coverAuraView.setAmoledProgress(amoledProgress)
-        collapseBtnGlass.setAmoledProgress(amoledProgress)
         returnPillGlass.setAmoledProgress(amoledProgress)
         lyricTunerPanelGlass.setAmoledProgress(amoledProgress)
         searchOnlineGlass.setAmoledProgress(amoledProgress)
@@ -1753,7 +1900,6 @@ class NowPlayingView(
     }
 
     fun setGlassTransparency(level: Float) {
-        collapseBtnGlass.setContinuousTransparency(level)
         returnPillGlass.setContinuousTransparency(level)
         lyricTunerPanelGlass.setContinuousTransparency(level)
         searchOnlineGlass.setContinuousTransparency(level)
@@ -1772,7 +1918,6 @@ class NowPlayingView(
             reduceMotionFlag = flags.reduceMotion
             syncAnimationLifecycleGates()
         }
-        collapseBtnGlass.setAccessibilityFlags(flags)
         returnPillGlass.setAccessibilityFlags(flags)
         lyricTunerPanelGlass.setAccessibilityFlags(flags)
         searchOnlineGlass.setAccessibilityFlags(flags)
@@ -2052,6 +2197,10 @@ class NowPlayingView(
 
     override fun onDetachedFromWindow() {
         modeSlideController.reset()
+        swipeDismissController.reset()
+        swipeVelocityTracker?.recycle()
+        swipeVelocityTracker = null
+        swipeDismissDragNotified = false
         coverSwipePointerId = MotionEvent.INVALID_POINTER_ID
         mainHandler.removeCallbacks(autoResumeRunnable)
         mainHandler.removeCallbacks(sleepDisplayTicker)
@@ -2060,6 +2209,8 @@ class NowPlayingView(
         lyricsAdapter.cancelScrollAnimation(lyricsRecycler)
         SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
         SpringAnimatorHelper.cancelSpring(this, CHANNEL_LYRICS_FULLSCREEN)
+        SpringAnimatorHelper.cancelSpring(this, CHANNEL_SWIPE_DISMISS)
+        translationY = 0f
         SpringAnimatorHelper.cancelSpring(this, CHANNEL_AMOLED)
         SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
         utilityTrigger.alpha = 1f
@@ -2213,19 +2364,6 @@ class NowPlayingView(
                 outline.setRoundRect(0, 0, view.width, view.height, r)
             }
         }
-        collapseBtn.apply {
-            setImageResource(R.drawable.ic_chevron_down)
-            imageTintList = ColorStateList.valueOf(0xE6FFFFFF.toInt())
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            background = collapseBtnGlass
-            elevation = 0f
-            outlineProvider = triggerOutline
-            clipToOutline = true
-            contentDescription = context.getString(R.string.cd_back)
-            setPadding(dp(11), dp(11), dp(11), dp(11))
-            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT, collapseBtnGlass)
-            setOnClickListener { onCollapse() }
-        }
         utilityTrigger.apply {
             background = utilityTriggerGlass
             elevation = 0f
@@ -2260,10 +2398,6 @@ class NowPlayingView(
         )
 
         topHeaderFrame.addView(
-            collapseBtn,
-            LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.START)
-        )
-        topHeaderFrame.addView(
             utilityTrigger,
             LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.END)
         )
@@ -2278,35 +2412,6 @@ class NowPlayingView(
             }
         )
 
-        var downY = 0f
-        var downX = 0f
-        topHeaderFrame.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = event.x
-                    downY = event.y
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dy = event.y - downY
-                    val dx = event.x - downX
-                    if (dy > touchSlop * 5 && dy > abs(dx) * 1.4f) {
-                        onCollapse()
-                        return@setOnTouchListener true
-                    }
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (displayMode == DisplayMode.LYRICS_FOCUS &&
-                        abs(event.x - downX) < touchSlop &&
-                        abs(event.y - downY) < touchSlop &&
-                        event.x <= dp(56)
-                    ) {
-                        setDisplayMode(DisplayMode.FULL_COVER, animate = true, syncScrub = true)
-                        return@setOnTouchListener true
-                    }
-                }
-            }
-            false
-        }
         coverContainer.setOnTouchListener { v, event ->
             // In Lyrics mode, tap on the lowered 44dp mini-cover returns cleanly to Cover mode
             if (modeProgress > 1.5f) {
@@ -2351,8 +2456,7 @@ class NowPlayingView(
                     if (collapse) {
                         coverSwipePointerId = MotionEvent.INVALID_POINTER_ID
                         coverCard.translationX = 0f
-                        onCollapse()
-                        return@setOnTouchListener true
+                        return@setOnTouchListener false
                     }
                     if (coverSwipeController.state == HorizontalSwipeCommitController.GestureState.HORIZONTAL_DRAG) {
                         if (prevState != HorizontalSwipeCommitController.GestureState.HORIZONTAL_DRAG) {
@@ -2430,27 +2534,134 @@ class NowPlayingView(
         return rawX >= left && rawX <= left + w && rawY >= top && rawY <= top + h
     }
 
+    private fun notifySwipeDismissDragActive(active: Boolean) {
+        if (swipeDismissDragNotified == active) return
+        swipeDismissDragNotified = active
+        onSwipeDismissActiveChanged?.invoke(active)
+    }
+
+    private fun recordSwipeVelocitySample(event: MotionEvent) {
+        val vt = swipeVelocityTracker ?: return
+        val tx = translationX
+        val ty = translationY
+        if (tx != 0f || ty != 0f) {
+            event.offsetLocation(tx, ty)
+            vt.addMovement(event)
+            event.offsetLocation(-tx, -ty)
+        } else {
+            vt.addMovement(event)
+        }
+    }
+
+    private fun handleSwipeDismissMove(ev: MotionEvent): Boolean {
+        val swipePid = swipeDismissController.activePointerId
+        if (swipePid == MotionEvent.INVALID_POINTER_ID) return false
+        if (!swipeDismissController.isDragging &&
+            (modeSlideController.isDragging ||
+                swipeDismissController.state != SwipeDownDismissController.State.TRACKING_CANDIDATE)
+        ) {
+            return false
+        }
+        recordSwipeVelocitySample(ev)
+        val sIdx = ev.findPointerIndex(swipePid)
+        if (sIdx < 0) return false
+        val pRawX = ev.getX(sIdx) + (ev.rawX - ev.x)
+        val pRawY = ev.getY(sIdx) + (ev.rawY - ev.y)
+        if (swipeDismissController.onMove(swipePid, pRawX, pRawY, touchSlop.toFloat())) {
+            modeSlideController.reset()
+            notifySwipeDismissDragActive(true)
+            translationY = swipeDismissController.translationY
+            return true
+        }
+        return false
+    }
+
+    private fun handleModeSlideMove(ev: MotionEvent, nowMs: Long): Boolean {
+        val modePid = modeSlideController.activePointerId
+        if (modePid == MotionEvent.INVALID_POINTER_ID) return false
+        val pIdx = ev.findPointerIndex(modePid)
+        if (pIdx < 0) return false
+        val pageW = (width.takeIf { it > 0 } ?: 1).toFloat()
+        val nextP = modeSlideController.onMove(
+            pointerId = modePid,
+            x = ev.getX(pIdx),
+            y = ev.getY(pIdx),
+            pageWidthPx = pageW,
+            touchSlopPx = touchSlop.toFloat(),
+            nowMs = nowMs
+        )
+        if (modeSlideController.isDragging) {
+            swipeDismissController.reset()
+            swipeVelocityTracker?.clear()
+            applyModeProgress(nextP)
+            return true
+        }
+        return false
+    }
+
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-        if (isModalOpen() || zenModeActive) return super.onInterceptTouchEvent(ev)
+        if (isModalOpen() || zenModeActive) {
+            modeSlideController.reset()
+            swipeDismissController.reset()
+            swipeVelocityTracker?.clear()
+            return super.onInterceptTouchEvent(ev)
+        }
         val nowMs = SystemClock.elapsedRealtime()
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val rawX = ev.rawX
                 val rawY = ev.rawY
-                // Never hijack bottom dock (seekbar, play loupe, scrub pill), grabber, top-right utility trigger, or lyric tuner
-                if (isPointInsideView(collapsibleDockControls, rawX, rawY) ||
-                    (displayMode != DisplayMode.LYRICS_FOCUS && isPointInsideView(dockTrackRow, rawX, rawY)) ||
+                val inBlockedControl = isPointInsideView(utilityTrigger, rawX, rawY) ||
+                    isPointInsideView(seekWaveformView, rawX, rawY) ||
+                    isPointInsideView(modeScrubPill, rawX, rawY) ||
                     isPointInsideView(lyricsGrabberView, rawX, rawY) ||
-                    isPointInsideView(utilityTrigger, rawX, rawY) ||
-                    isPointInsideView(lyricTunerPanel, rawX, rawY)
-                ) {
-                    modeSlideController.reset()
-                    return false
+                    isPointInsideView(lyricTunerPanel, rawX, rawY) ||
+                    isPointInsideView(returnToActivePill, rawX, rawY) ||
+                    isPointInsideView(lyricQuoteBar, rawX, rawY)
+                val isLyricsMode = displayMode == DisplayMode.LYRICS_FOCUS ||
+                    (lyricsContainer.visibility == View.VISIBLE && lyricsContainer.alpha > 0.5f)
+                val inBottomDock = isPointInsideView(collapsibleDockControls, rawX, rawY) ||
+                    (!isLyricsMode && isPointInsideView(dockTrackRow, rawX, rawY))
+                val inLyricsList = isLyricsMode && isPointInsideView(lyricsContainer, rawX, rawY)
+                val lyricsCanScrollUp = inLyricsList &&
+                    lyricsRecycler.visibility == View.VISIBLE &&
+                    lyricsRecycler.canScrollVertically(-1)
+
+                val dismissEligible = SwipeDownDismissController.isZoneEligible(
+                    isModalOpen = false,
+                    isZenMode = false,
+                    localDownY = ev.y + translationY,
+                    topInsetPx = topInsetPx.toFloat(),
+                    isLyricsMode = isLyricsMode,
+                    inBlockedControl = inBlockedControl,
+                    inBottomDock = inBottomDock,
+                    inLyricsList = inLyricsList,
+                    lyricsCanScrollUp = lyricsCanScrollUp
+                )
+                if (dismissEligible) {
+                    SpringAnimatorHelper.cancelSpring(this, CHANNEL_SWIPE_DISMISS)
+                    val vt = swipeVelocityTracker ?: VelocityTracker.obtain().also { swipeVelocityTracker = it }
+                    vt.clear()
+                } else {
+                    swipeVelocityTracker?.clear()
                 }
-                // In Full Cover mode, touches directly on coverCard belong strictly to 72dp track-change swipe
-                if (displayMode == DisplayMode.FULL_COVER &&
-                    modeProgress < 0.35f &&
-                    isPointInsideView(coverCard, rawX, rawY)
+                swipeDismissController.reset()
+                swipeDismissController.onDown(
+                    pointerId = ev.getPointerId(0),
+                    rawX = rawX,
+                    rawY = rawY,
+                    eligible = dismissEligible,
+                    currentTranslationY = translationY
+                )
+                if (dismissEligible) {
+                    recordSwipeVelocitySample(ev)
+                }
+
+                // Never hijack bottom dock (seekbar, play loupe, scrub pill), grabber, top-right utility trigger, or lyric tuner
+                if (inBlockedControl ||
+                    inBottomDock ||
+                    translationY > 0.5f ||
+                    (displayMode == DisplayMode.FULL_COVER && modeProgress < 0.35f && isPointInsideView(coverCard, rawX, rawY))
                 ) {
                     modeSlideController.reset()
                     return false
@@ -2461,29 +2672,21 @@ class NowPlayingView(
                 return false
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                return modeSlideController.isDragging
+                return swipeDismissController.isDragging || modeSlideController.isDragging
             }
             MotionEvent.ACTION_MOVE -> {
-                if (modeSlideController.activePointerId == MotionEvent.INVALID_POINTER_ID) return false
-                val pIdx = ev.findPointerIndex(modeSlideController.activePointerId)
-                if (pIdx < 0) return false
-                val pageW = (width.takeIf { it > 0 } ?: 1).toFloat()
-                val nextP = modeSlideController.onMove(
-                    pointerId = modeSlideController.activePointerId,
-                    x = ev.getX(pIdx),
-                    y = ev.getY(pIdx),
-                    pageWidthPx = pageW,
-                    touchSlopPx = touchSlop.toFloat(),
-                    nowMs = nowMs
-                )
-                if (modeSlideController.isDragging) {
-                    applyModeProgress(nextP)
-                    return true
-                }
-                return false
+                if (swipeDismissController.isDragging || modeSlideController.isDragging) return true
+                if (handleSwipeDismissMove(ev)) return true
+                return handleModeSlideMove(ev, nowMs)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val caughtMidFlight = translationY > 0.5f && swipeDismissController.activePointerId != MotionEvent.INVALID_POINTER_ID
+                swipeDismissController.reset()
+                swipeVelocityTracker?.clear()
                 modeSlideController.reset()
+                if (caughtMidFlight) {
+                    snapBackSwipeDismiss(velocityY = 0f, isCancel = ev.actionMasked == MotionEvent.ACTION_CANCEL)
+                }
                 return false
             }
         }
@@ -2492,45 +2695,132 @@ class NowPlayingView(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (modeSlideController.activePointerId == MotionEvent.INVALID_POINTER_ID) {
+        val swipePid = swipeDismissController.activePointerId
+        val modePid = modeSlideController.activePointerId
+        if (swipePid == MotionEvent.INVALID_POINTER_ID && modePid == MotionEvent.INVALID_POINTER_ID) {
             return super.onTouchEvent(event)
         }
         val nowMs = SystemClock.elapsedRealtime()
         val pageW = (width.takeIf { it > 0 } ?: 1).toFloat()
         when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> return true
             MotionEvent.ACTION_POINTER_DOWN -> return true
             MotionEvent.ACTION_MOVE -> {
-                val pIdx = event.findPointerIndex(modeSlideController.activePointerId)
-                if (pIdx < 0) return true
-                val nextP = modeSlideController.onMove(
-                    pointerId = modeSlideController.activePointerId,
-                    x = event.getX(pIdx),
-                    y = event.getY(pIdx),
-                    pageWidthPx = pageW,
-                    touchSlopPx = touchSlop.toFloat(),
-                    nowMs = nowMs
-                )
-                if (modeSlideController.isDragging) {
-                    applyModeProgress(nextP)
+                if (!handleSwipeDismissMove(event)) {
+                    handleModeSlideMove(event, nowMs)
                 }
                 return true
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 val upId = event.getPointerId(event.actionIndex)
-                if (upId != modeSlideController.activePointerId) return true
-                commitModeSlideRelease(upId, pageW, isCancel = false)
+                if (swipeDismissController.isDragging && upId == swipePid) {
+                    finishSwipeDismissRelease(upId, isCancel = false)
+                    return true
+                }
+                if (modeSlideController.isDragging && upId == modePid) {
+                    commitModeSlideRelease(upId, pageW, isCancel = false)
+                    swipeDismissController.reset()
+                    swipeVelocityTracker?.clear()
+                    return true
+                }
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                commitModeSlideRelease(
-                    pointerId = modeSlideController.activePointerId,
-                    pageWidthPx = pageW,
-                    isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
-                )
+                val isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
+                if (swipeDismissController.isDragging || translationY > 0.5f) {
+                    finishSwipeDismissRelease(swipePid, isCancel = isCancel)
+                    return true
+                }
+                if (modeSlideController.isDragging) {
+                    commitModeSlideRelease(modePid, pageW, isCancel = isCancel)
+                } else {
+                    modeSlideController.reset()
+                }
+                swipeDismissController.reset()
+                swipeVelocityTracker?.clear()
                 return true
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    private fun finishSwipeDismissRelease(pointerId: Int, isCancel: Boolean) {
+        var velocityY = 0f
+        if (!isCancel && pointerId != MotionEvent.INVALID_POINTER_ID) {
+            swipeVelocityTracker?.let { vt ->
+                vt.computeCurrentVelocity(1000, maxFlingVelocityPxPerSec)
+                velocityY = vt.getYVelocity(pointerId)
+            }
+        }
+        val decision = swipeDismissController.onRelease(
+            pointerId = pointerId,
+            velocityYPxPerSec = velocityY,
+            containerHeightPx = height.toFloat(),
+            isCancel = isCancel
+        )
+        swipeVelocityTracker?.clear()
+        modeSlideController.reset()
+
+        if (decision.shouldDismiss) {
+            completeSwipeDismissAnimation(decision.velocityYPxPerSec)
+        } else {
+            snapBackSwipeDismiss(decision.velocityYPxPerSec, isCancel)
+        }
+    }
+
+    private fun completeSwipeDismissAnimation(velocityYPxPerSec: Float) {
+        val exitY = height.toFloat().coerceAtLeast(1f)
+        val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context) || reduceMotionFlag
+        if (reduced || !hostActive) {
+            SpringAnimatorHelper.cancelSpring(this, CHANNEL_SWIPE_DISMISS)
+            translationY = exitY
+            onCollapse()
+            translationY = 0f
+            notifySwipeDismissDragActive(false)
+            return
+        }
+        SpringAnimatorHelper.animateSpring(
+            key = this,
+            start = translationY,
+            target = exitY,
+            stiffness = SWIPE_DISMISS_EXIT_SPRING.stiffness,
+            dampingRatio = SWIPE_DISMISS_EXIT_SPRING.dampingRatio,
+            valueThreshold = 2f,
+            channel = CHANNEL_SWIPE_DISMISS,
+            initialVelocity = velocityYPxPerSec.coerceAtLeast(0f),
+            onUpdate = { ty -> translationY = ty.coerceAtLeast(0f) },
+            onEnd = {
+                onCollapse()
+                translationY = 0f
+                notifySwipeDismissDragActive(false)
+            }
+        )
+    }
+
+    private fun snapBackSwipeDismiss(velocityY: Float, isCancel: Boolean) {
+        val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context) || reduceMotionFlag
+        if (reduced || !hostActive || translationY <= 0.5f) {
+            SpringAnimatorHelper.cancelSpring(this, CHANNEL_SWIPE_DISMISS)
+            translationY = 0f
+            notifySwipeDismissDragActive(false)
+            return
+        }
+        val snapProfile = SpringAnimatorHelper.SPRING_SNAPPY
+        SpringAnimatorHelper.animateSpring(
+            key = this,
+            start = translationY,
+            target = 0f,
+            stiffness = snapProfile.stiffness,
+            dampingRatio = snapProfile.dampingRatio,
+            valueThreshold = 0.5f,
+            channel = CHANNEL_SWIPE_DISMISS,
+            initialVelocity = if (isCancel) 0f else velocityY,
+            onUpdate = { ty -> translationY = ty.coerceAtLeast(0f) },
+            onEnd = {
+                translationY = 0f
+                notifySwipeDismissDragActive(false)
+            }
+        )
     }
 
     private fun commitModeSlideRelease(pointerId: Int, pageWidthPx: Float, isCancel: Boolean) {
@@ -2630,7 +2920,6 @@ class NowPlayingView(
                     eng.seekTo(target)
                 }
             }
-            onCollapse = { this@NowPlayingView.onCollapse() }
         }
 
         lyricsAdapter = LyricsRecyclerAdapter(
@@ -3943,8 +4232,6 @@ class NowPlayingView(
         ambientMeshView.setMeshPalette(AmbientMeshMath.fromCoverPalette(newPalette))
         ambientMeshView.setAccentGlowColor(newPalette.accentGlow)
         coverAuraView.setAuraColor(newPalette.accentGlow)
-        collapseBtnGlass.setPalette(newPalette)
-        collapseBtnGlass.setPureLiquidColor(newPalette.vividPrimary)
         vinylDiscView.setPalette(newPalette)
         returnPillGlass.setPalette(newPalette)
         returnPillGlass.setTintProfile(baseFraction = 0.65f, accentFraction = 0.25f, preferAccentGlow = true)
@@ -5720,5 +6007,7 @@ class NowPlayingView(
         const val CHANNEL_PLAY_SCALE_Y = 29
         const val CHANNEL_LYRICS_FULLSCREEN = 30
         const val CHANNEL_GRABBER_GLOW = 31
+        const val CHANNEL_SWIPE_DISMISS = 32
+        val SWIPE_DISMISS_EXIT_SPRING = SpringAnimatorHelper.springFromResponse(responseMs = 240f, dampingFraction = 1.0f)
     }
 }

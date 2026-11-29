@@ -1552,4 +1552,118 @@ class MotionAndInteractiveUiTest {
         assertTrue(meshBlock.contains("clipToOutline = true"))
         assertTrue(npSource.contains("reduceMotionFlag"))
     }
+
+    @Test
+    fun swipeDownDismissController_enforces22PercentThresholdFlickMomentumHorizontalGuardAndZoneRules() {
+        assertEquals(0.22f, NowPlayingView.SwipeDownDismissController.DISMISS_HEIGHT_FRACTION, 0.0001f)
+        assertEquals(1.25f, NowPlayingView.SwipeDownDismissController.HORIZONTAL_RATIO_GUARD, 0.0001f)
+
+        val screenH = 2000f // 22% threshold = 440px
+        val slop = 24f
+        val ctrl = NowPlayingView.SwipeDownDismissController()
+
+        // 1. Slow drag < 22% snaps back (shouldDismiss = false) and tracks 1:1 >= 0f
+        ctrl.onDown(pointerId = 1, rawX = 400f, rawY = 300f, eligible = true)
+        assertFalse(ctrl.onMove(pointerId = 1, rawX = 400f, rawY = 320f, touchSlopPx = slop)) // <= slop
+        assertFalse(ctrl.isDragging)
+        assertTrue(ctrl.onMove(pointerId = 1, rawX = 400f, rawY = 600f, touchSlopPx = slop)) // +300px < 440px
+        assertTrue(ctrl.isDragging)
+        assertEquals(300f, ctrl.translationY, 0.001f)
+        // Multi-touch second pointer cannot hijack active drag
+        assertFalse(ctrl.onMove(pointerId = 2, rawX = 400f, rawY = 1500f, touchSlopPx = slop))
+        val slowShort = ctrl.onRelease(pointerId = 1, velocityYPxPerSec = 80f, containerHeightPx = screenH, isCancel = false)
+        assertTrue(slowShort.wasDragging)
+        assertFalse(slowShort.shouldDismiss)
+
+        // 2. Drag >= 22% height dismisses even at low velocity
+        ctrl.onDown(pointerId = 1, rawX = 400f, rawY = 300f, eligible = true)
+        assertTrue(ctrl.onMove(pointerId = 1, rawX = 400f, rawY = 740f, touchSlopPx = slop)) // +440px == 22%
+        assertEquals(440f, ctrl.translationY, 0.001f)
+        val distanceCommit = ctrl.onRelease(pointerId = 1, velocityYPxPerSec = 0f, containerHeightPx = screenH, isCancel = false)
+        assertTrue(distanceCommit.wasDragging)
+        assertTrue(distanceCommit.shouldDismiss)
+
+        // 3. Fast downward flick (< 22% drag, projected past 22% with 0.998 deceleration) dismisses; cancel does not
+        ctrl.onDown(pointerId = 3, rawX = 400f, rawY = 300f, eligible = true)
+        assertTrue(ctrl.onMove(pointerId = 3, rawX = 400f, rawY = 430f, touchSlopPx = slop)) // +130px (> 20% of 440px)
+        val flickCommit = ctrl.onRelease(pointerId = 3, velocityYPxPerSec = 950f, containerHeightPx = screenH, isCancel = false)
+        assertTrue(flickCommit.shouldDismiss)
+
+        ctrl.onDown(pointerId = 4, rawX = 400f, rawY = 300f, eligible = true)
+        assertTrue(ctrl.onMove(pointerId = 4, rawX = 400f, rawY = 900f, touchSlopPx = slop))
+        val cancelRelease = ctrl.onRelease(pointerId = 4, velocityYPxPerSec = 1500f, containerHeightPx = screenH, isCancel = true)
+        assertFalse(cancelRelease.shouldDismiss)
+
+        // 4. Horizontal drag is rejected and never transitions to vertical dismiss even if finger later moves down
+        ctrl.onDown(pointerId = 5, rawX = 400f, rawY = 500f, eligible = true)
+        assertFalse(ctrl.onMove(pointerId = 5, rawX = 450f, rawY = 510f, touchSlopPx = slop)) // dx=50 > slop
+        assertEquals(NowPlayingView.SwipeDownDismissController.State.REJECTED, ctrl.state)
+        assertFalse(ctrl.onMove(pointerId = 5, rawX = 450f, rawY = 1200f, touchSlopPx = slop))
+        assertFalse(ctrl.isDragging)
+        assertEquals(0f, ctrl.translationY, 0.001f)
+        assertFalse(ctrl.onRelease(pointerId = 5, velocityYPxPerSec = 1500f, containerHeightPx = screenH, isCancel = false).shouldDismiss)
+
+        // 5. Diagonal drag violating 1.25x vertical dominance stays non-dragging until rejected
+        ctrl.onDown(pointerId = 6, rawX = 400f, rawY = 500f, eligible = true)
+        assertFalse(ctrl.onMove(pointerId = 6, rawX = 432f, rawY = 532f, touchSlopPx = slop)) // dy=32 <= 32*1.25=40
+        assertFalse(ctrl.isDragging)
+
+        // 6. Zone guards: status bar (MIUI), popover/modal, controls, and scrolled lyrics list
+        assertFalse(
+            NowPlayingView.SwipeDownDismissController.isZoneEligible(
+                isModalOpen = true, isZenMode = false, localDownY = 200f, topInsetPx = 80f,
+                isLyricsMode = false, inBlockedControl = false, inBottomDock = false,
+                inLyricsList = false, lyricsCanScrollUp = false
+            )
+        )
+        assertFalse(
+            NowPlayingView.SwipeDownDismissController.isZoneEligible(
+                isModalOpen = false, isZenMode = false, localDownY = 50f, topInsetPx = 80f,
+                isLyricsMode = false, inBlockedControl = false, inBottomDock = false,
+                inLyricsList = false, lyricsCanScrollUp = false
+            )
+        )
+        assertFalse(
+            NowPlayingView.SwipeDownDismissController.isZoneEligible(
+                isModalOpen = false, isZenMode = false, localDownY = 1800f, topInsetPx = 80f,
+                isLyricsMode = true, inBlockedControl = true, inBottomDock = false,
+                inLyricsList = false, lyricsCanScrollUp = false
+            )
+        )
+        // Lyrics mode: blocked inside lyrics list if not at top (canScrollVertically(-1) == true)
+        assertFalse(
+            NowPlayingView.SwipeDownDismissController.isZoneEligible(
+                isModalOpen = false, isZenMode = false, localDownY = 600f, topInsetPx = 80f,
+                isLyricsMode = true, inBlockedControl = false, inBottomDock = false,
+                inLyricsList = true, lyricsCanScrollUp = true
+            )
+        )
+        // Lyrics mode: allowed inside lyrics list when at very top (!canScrollVertically(-1))
+        assertTrue(
+            NowPlayingView.SwipeDownDismissController.isZoneEligible(
+                isModalOpen = false, isZenMode = false, localDownY = 600f, topInsetPx = 80f,
+                isLyricsMode = true, inBlockedControl = false, inBottomDock = false,
+                inLyricsList = true, lyricsCanScrollUp = false
+            )
+        )
+        // Lyrics mode: allowed in top header / mini-header even when lyrics list is scrolled down
+        assertTrue(
+            NowPlayingView.SwipeDownDismissController.isZoneEligible(
+                isModalOpen = false, isZenMode = false, localDownY = 150f, topInsetPx = 80f,
+                isLyricsMode = true, inBlockedControl = false, inBottomDock = false,
+                inLyricsList = false, lyricsCanScrollUp = true
+            )
+        )
+    }
+
+    @Test
+    fun nowPlayingHeader_removesCollapseBtnAndTopGrabberKeepingOnlyUtilityTrigger() {
+        val npSource = File("src/main/kotlin/com/laguku/player/ui/player/NowPlayingView.kt").readText()
+        assertFalse(npSource.contains("collapseBtn"))
+        assertFalse(npSource.contains("collapseBtnGlass"))
+        assertFalse(npSource.contains("ic_chevron_down"))
+        assertFalse(npSource.contains("cd_back"))
+        assertTrue(npSource.contains("topHeaderFrame.addView(\n            utilityTrigger") || npSource.contains("topHeaderFrame.addView(\r\n            utilityTrigger"))
+        assertFalse(File("src/main/res/drawable/ic_chevron_down.xml").exists())
+    }
 }

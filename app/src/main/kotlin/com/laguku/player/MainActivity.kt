@@ -615,6 +615,21 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
                     playbackBinder?.getService()?.saveCurrentRouteProfile()
                 }
             }
+            onSwipeDismissActiveChanged = { active ->
+                if (active) {
+                    if (isNowPlayingVisible) {
+                        SpringAnimatorHelper.cancelSpring(nowPlayingView, 0)
+                        nowPlayingView.alpha = 1f
+                        nowPlayingView.scaleX = 1f
+                        nowPlayingView.scaleY = 1f
+                        libraryView.visibility = View.VISIBLE
+                        libraryView.scaleX = 1f
+                        libraryView.scaleY = 1f
+                    }
+                } else if (isNowPlayingVisible && nowPlayingView.translationY == 0f) {
+                    libraryView.visibility = View.INVISIBLE
+                }
+            }
         }
 
         rootFrame.addView(amoledOverlayView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
@@ -1261,11 +1276,24 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
 
     private fun hideNowPlaying() {
         if (!isNowPlayingVisible) return
+        val alreadyDismissedBySwipe = nowPlayingView.height > 0 &&
+            nowPlayingView.translationY >= nowPlayingView.height * 0.8f
         isNowPlayingVisible = false
         nowPlayingView.setPlayerVisible(false)
         audioEngine?.setVisualizerActive(false)
         SpringAnimatorHelper.cancelSpring(nowPlayingView)
         libraryView.visibility = View.VISIBLE
+        if (alreadyDismissedBySwipe) {
+            libraryView.scaleX = 1f
+            libraryView.scaleY = 1f
+            nowPlayingView.visibility = View.GONE
+            nowPlayingView.translationY = 0f
+            nowPlayingView.scaleX = 1f
+            nowPlayingView.scaleY = 1f
+            nowPlayingView.alpha = 0f
+            return
+        }
+        val startTy = nowPlayingView.translationY
         val endOffset = (rootFrame.height * 0.08f).coerceAtLeast(32f)
         val reduced = SpringAnimatorHelper.isReducedMotionEnabled(this)
         val stiffness = if (reduced) SpringAnimatorHelper.SPRING_REDUCED_MOTION.stiffness else PageMotionSpec.PAGE_MORPH_STIFFNESS
@@ -1279,7 +1307,7 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             onUpdate = { p ->
                 val clamped = p.coerceIn(0f, 1f)
                 nowPlayingView.alpha = 1f - clamped
-                nowPlayingView.translationY = endOffset * p
+                nowPlayingView.translationY = startTy + endOffset * p
                 val npScale = 1f - (1f - PageMotionSpec.LIBRARY_RECEDE_SCALE) * p
                 nowPlayingView.scaleX = npScale
                 nowPlayingView.scaleY = npScale
