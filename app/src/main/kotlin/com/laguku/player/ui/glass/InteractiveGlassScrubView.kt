@@ -244,8 +244,16 @@ class InteractiveGlassScrubView(
     private val verticalPaddingPx = (5f * density).toInt()
     private val horizontalPaddingPx = (6f * density).toInt()
 
-    private val containerGlass = LiquidGlassDrawable(context, cornerRadiusDp, rimWidthDp = rimWidthDp)
-    private val indicatorGlass = LiquidGlassDrawable(context, (cornerRadiusDp - 6f).coerceAtLeast(14f), rimWidthDp = rimWidthDp)
+    private val containerGlass = LiquidGlassDrawable(
+        context,
+        cornerRadiusDp,
+        rimWidthDp = rimWidthDp.coerceAtLeast(1.05f)
+    )
+    private val indicatorGlass = LiquidGlassDrawable(
+        context,
+        (cornerRadiusDp - 6f).coerceAtLeast(14f),
+        rimWidthDp = (rimWidthDp * 1.25f).coerceAtLeast(1.15f)
+    )
     private val indicatorBounds = Rect()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val dwellController = ScrubDwellController()
@@ -321,8 +329,17 @@ class InteractiveGlassScrubView(
         setWillNotDraw(false)
         clipChildren = false
         clipToPadding = false
-        containerGlass.setTintProfile(baseFraction = 0.64f, accentFraction = 0.06f, preferAccentGlow = false)
-        indicatorGlass.setTintProfile(baseFraction = 0.28f, accentFraction = 0.42f, preferAccentGlow = true)
+        containerGlass.setTintProfile(
+            baseFraction = DEFAULT_CONTAINER_BASE_FRACTION,
+            accentFraction = 0.08f,
+            preferAccentGlow = false
+        )
+        indicatorGlass.setTintProfile(
+            baseFraction = DEFAULT_LENS_BASE_FRACTION,
+            accentFraction = 0.34f,
+            preferAccentGlow = true
+        )
+        indicatorGlass.setSpecularIntensity(IDLE_LENS_SPECULAR)
         addView(slotsRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(accentSlotsRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
@@ -330,12 +347,29 @@ class InteractiveGlassScrubView(
     fun setNeutralLensMode(neutral: Boolean) {
         neutralLensMode = neutral
         if (neutral) {
-            containerGlass.setTintProfile(baseFraction = 0.64f, accentFraction = 0.04f, preferAccentGlow = false)
-            indicatorGlass.setTintProfile(baseFraction = 0.22f, accentFraction = 0.10f, preferAccentGlow = false)
+            containerGlass.setTintProfile(
+                baseFraction = DEFAULT_CONTAINER_BASE_FRACTION,
+                accentFraction = 0.06f,
+                preferAccentGlow = false
+            )
+            indicatorGlass.setTintProfile(
+                baseFraction = DEFAULT_LENS_BASE_FRACTION,
+                accentFraction = 0.14f,
+                preferAccentGlow = false
+            )
         } else {
-            containerGlass.setTintProfile(baseFraction = 0.64f, accentFraction = 0.06f, preferAccentGlow = false)
-            indicatorGlass.setTintProfile(baseFraction = 0.28f, accentFraction = 0.42f, preferAccentGlow = true)
+            containerGlass.setTintProfile(
+                baseFraction = DEFAULT_CONTAINER_BASE_FRACTION,
+                accentFraction = 0.08f,
+                preferAccentGlow = false
+            )
+            indicatorGlass.setTintProfile(
+                baseFraction = DEFAULT_LENS_BASE_FRACTION,
+                accentFraction = 0.34f,
+                preferAccentGlow = true
+            )
         }
+        indicatorGlass.setSpecularIntensity(IDLE_LENS_SPECULAR)
         invalidate()
     }
 
@@ -562,11 +596,12 @@ class InteractiveGlassScrubView(
                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
                 indicatorGlass.setTintProfile(
-                    baseFraction = 0.24f,
-                    accentFraction = if (neutralLensMode) 0.12f else 0.52f,
+                    baseFraction = DEFAULT_LENS_BASE_FRACTION,
+                    accentFraction = if (neutralLensMode) 0.16f else 0.42f,
                     preferAccentGlow = !neutralLensMode
                 )
                 indicatorGlass.setMotionState(0f, touchActive = true)
+                indicatorGlass.setSpecularIntensity(ACTIVE_LENS_SPECULAR)
                 indicatorGlass.setFingertipIllumination(x - indicatorBounds.left, y - indicatorBounds.top, 1f)
                 containerGlass.setFingertipIllumination(x, y, 0.55f)
                 SpringAnimatorHelper.broadcastNeighborLightBleed(this, x, y, active = true)
@@ -689,11 +724,12 @@ class InteractiveGlassScrubView(
         selectedIndex = target
         previewIndex = target
         indicatorGlass.setTintProfile(
-            baseFraction = if (neutralLensMode) 0.22f else 0.28f,
-            accentFraction = if (neutralLensMode) 0.10f else 0.42f,
+            baseFraction = DEFAULT_LENS_BASE_FRACTION,
+            accentFraction = if (neutralLensMode) 0.14f else 0.34f,
             preferAccentGlow = !neutralLensMode
         )
         indicatorGlass.setMotionState(0f, touchActive = false)
+        indicatorGlass.setSpecularIntensity(IDLE_LENS_SPECULAR)
         indicatorGlass.setGelDeformation(1f, 1f)
         indicatorGlass.setFingertipIllumination(x, y, 0f)
         containerGlass.setFingertipIllumination(x, y, 0f)
@@ -824,11 +860,15 @@ class InteractiveGlassScrubView(
         )
     }
 
-    private companion object {
-        const val FLICK_VELOCITY_PX_PER_MS = 0.11f
-        const val CHANNEL_CENTER = 10
-        const val CHANNEL_WIDTH = 11
-        const val CHANNEL_SCALE_X = 12
-        const val CHANNEL_SCALE_Y = 13
+    companion object {
+        const val DEFAULT_CONTAINER_BASE_FRACTION = LiquidGlassDrawable.GlassTokens.DEFAULT_CONTAINER_BASE_FRACTION
+        const val DEFAULT_LENS_BASE_FRACTION = LiquidGlassDrawable.GlassTokens.DEFAULT_LENS_BASE_FRACTION
+        private const val IDLE_LENS_SPECULAR = 0.38f
+        private const val ACTIVE_LENS_SPECULAR = 0.85f
+        private const val FLICK_VELOCITY_PX_PER_MS = 0.11f
+        private const val CHANNEL_CENTER = 10
+        private const val CHANNEL_WIDTH = 11
+        private const val CHANNEL_SCALE_X = 12
+        private const val CHANNEL_SCALE_Y = 13
     }
 }

@@ -80,10 +80,10 @@ class LiquidGlassDrawable(
             preferVivid = true
         )
         private val CHROME_PROFILE = TierProfile(
-            baseAlpha = 0.42f,
-            accentAlpha = 0.18f,
-            sheenScale = 1.05f,
-            rimScale = 1.05f,
+            baseAlpha = 0.36f,
+            accentAlpha = 0.16f,
+            sheenScale = 1.18f,
+            rimScale = 1.32f,
             preferVivid = false
         )
 
@@ -107,6 +107,9 @@ class LiquidGlassDrawable(
         const val DEFAULT_GLASS_DENSITY = 0.50f
         const val MIN_GLASS_DENSITY = 0.08f
         const val MAX_GLASS_DENSITY = 0.85f
+        const val DEFAULT_CONTAINER_BASE_FRACTION = 0.36f
+        const val DEFAULT_LENS_BASE_FRACTION = 0.16f
+        const val SPECULAR_RIM_CONTRAST_BOOST = 1.45f
         const val DEFAULT_RIM_INTENSITY = 1.0f
         const val REDUCE_BRIGHT_EFFECTS_RIM_INTENSITY = 0.35f
         const val FINGERTIP_PEAK_ALPHA_DARK = 0.32f
@@ -156,7 +159,7 @@ class LiquidGlassDrawable(
         const val HIGH_CONTRAST_DARK_FILL: Int = 0xFF000000.toInt()
         const val HIGH_CONTRAST_DARK_BORDER: Int = 0xFFFFFFFF.toInt()
 
-        const val MIN_CONTINUOUS_ALPHA: Float = 0.26f
+        const val MIN_CONTINUOUS_ALPHA: Float = 0.14f
         const val MAX_CONTINUOUS_ALPHA: Float = 0.88f
         const val CLEAR_MEDIA_DIMMING_VEIL: Int = 0x59000000
 
@@ -461,7 +464,7 @@ class LiquidGlassDrawable(
     private var density: Float = (rimWidthPx / 1.2f).coerceAtLeast(1f)
     private var palette: CoverPalette = initialPalette
     private var pureLiquidColor: Int = initialPalette.vividPrimary
-    private var baseAlphaFraction: Float = 0.56f
+    private var baseAlphaFraction: Float = GlassTokens.DEFAULT_CONTAINER_BASE_FRACTION
     private var accentAlphaFraction: Float = 0.14f
     private var useAccentGlowAsTint: Boolean = false
     private var sheenScale: Float = 1f
@@ -1116,7 +1119,7 @@ class LiquidGlassDrawable(
         val sheenTopAlpha = if (accessibilityFlags.increaseContrast || accessibilityFlags.reduceTransparency) {
             0
         } else {
-            (0x22 * mat * sheenScale).roundToInt().coerceIn(0, 255)
+            (0x2E * mat * sheenScale).roundToInt().coerceIn(0, 255)
         }
         val sheenTop = (sheenTopAlpha shl 24) or 0xFFFFFF
         sheenPaint.shader = LinearGradient(
@@ -1137,9 +1140,10 @@ class LiquidGlassDrawable(
         } else {
             val contrastFactor = SpringAnimatorHelper.AmoledTransitionMath.computeRimContrastFactor(amoledProgress)
             val (ul, mid, lr) = BezelOpticsMath.computeRimLightAlphas(isLightPolarity, mat, effRim)
-            val ulByte = (ul * 255f * contrastFactor * rimScale).roundToInt().coerceIn(0, 255)
-            val midByte = (mid * 255f * rimScale).roundToInt().coerceIn(0, 255)
-            val lrByte = (lr * 255f * (1f + 0.35f * amoledProgress) * rimScale).roundToInt().coerceIn(0, 255)
+            val rimBoost = GlassTokens.SPECULAR_RIM_CONTRAST_BOOST
+            val ulByte = (ul * 255f * contrastFactor * rimScale * rimBoost).roundToInt().coerceIn(0, 255)
+            val midByte = (mid * 255f * rimScale * 0.72f).roundToInt().coerceIn(0, 255)
+            val lrByte = (lr * 255f * (1f + 0.35f * amoledProgress) * rimScale * 1.30f).roundToInt().coerceIn(0, 255)
             rimColors[0] = (ulByte shl 24) or 0xFFFFFF
             rimColors[1] = (midByte shl 24) or 0xFFFFFF
             rimColors[2] = (lrByte shl 24) or 0xFFFFFF
@@ -1280,13 +1284,13 @@ class LiquidGlassDrawable(
                     float gBand = m;
                     float bBand = clamp(m * (1.0 - effDisp), 0.0, 1.0);
 
-                    float baseIntensity = mix(0.24, 0.36, uLightPolarity) * (1.0 + 0.35 * uPressFactor) * uMaterialization * uRimIntensity;
+                    float baseIntensity = mix(0.32, 0.44, uLightPolarity) * (1.0 + 0.35 * uPressFactor) * uMaterialization * uRimIntensity;
                     float3 prism = float3(
                         mix(uTintColor.r, 1.0, 0.68) * rBand,
                         mix(uTintColor.g, 1.0, 0.72) * gBand,
                         mix(uTintColor.b, 1.0, 0.78) * bBand
                     );
-                    float alpha = clamp(m * baseIntensity * (0.45 + 0.55 * dir135), 0.0, 0.42);
+                    float alpha = clamp(m * baseIntensity * (0.32 + 0.68 * dir135), 0.0, 0.52);
                     return half4(prism * alpha, alpha);
                 }
             """

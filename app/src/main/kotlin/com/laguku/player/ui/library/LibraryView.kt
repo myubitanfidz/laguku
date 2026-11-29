@@ -135,6 +135,23 @@ class LibraryView(
                 LIST_TOP_PADDING_DP
     }
 
+    object LibraryBackdropMath {
+        const val ACTIVE_TOP_ALPHA = 0xCC
+        const val ACTIVE_MID_ALPHA = 0xC4
+        const val ACTIVE_BOTTOM_ALPHA = 0xA6
+        const val DEFAULT_OPAQUE_ALPHA = 0xFF
+
+        fun resolveStopAlphas(
+            hasActivePalette: Boolean,
+            isAmoledMode: Boolean
+        ): Triple<Int, Int, Int> {
+            if (isAmoledMode || !hasActivePalette) {
+                return Triple(DEFAULT_OPAQUE_ALPHA, DEFAULT_OPAQUE_ALPHA, DEFAULT_OPAQUE_ALPHA)
+            }
+            return Triple(ACTIVE_TOP_ALPHA, ACTIVE_MID_ALPHA, ACTIVE_BOTTOM_ALPHA)
+        }
+    }
+
     object NavBarScrollMath {
         const val COMPACT_SCALE = 0.94f
         const val SCROLL_THRESHOLD_PX = 16
@@ -166,6 +183,7 @@ class LibraryView(
 
     private val density = resources.displayMetrics.density
     private var palette: CoverPalette = CoverPaletteExtractor.defaultPalette()
+    private var hasActivePalette: Boolean = false
     private var dualColors = CoverPaletteExtractor.DualColorPathMath.extractChannels(palette)
     private var activeTrackPath: String? = null
     private var isAmoledMode: Boolean = false
@@ -329,6 +347,7 @@ class LibraryView(
 
     fun setPalette(newPalette: CoverPalette) {
         palette = newPalette
+        hasActivePalette = newPalette != CoverPaletteExtractor.defaultPalette()
         dualColors = CoverPaletteExtractor.DualColorPathMath.extractChannels(newPalette)
         applyPalette(newPalette)
         rebuildMatteShaders(width, height)
@@ -364,17 +383,21 @@ class LibraryView(
         if (w <= 0 || h <= 0) return
         val wf = w.toFloat()
         val hf = h.toFloat()
+        val (topA, midA, botA) = LibraryBackdropMath.resolveStopAlphas(hasActivePalette, isAmoledMode)
+        val topStop = (topA shl 24) or (dualColors.matteTop and 0x00FFFFFF)
+        val midStop = (midA shl 24) or (dualColors.matteBottom and 0x00FFFFFF)
+        val botStop = (botA shl 24) or (dualColors.matteBottom and 0x00FFFFFF)
         matteBgPaint.shader = LinearGradient(
             0f,
             0f,
             0f,
             hf,
-            dualColors.matteTop,
-            dualColors.matteBottom,
+            intArrayOf(topStop, midStop, botStop),
+            floatArrayOf(0f, 0.56f, 1f),
             Shader.TileMode.CLAMP
         )
-        val glowCenter = (0x88 shl 24) or (dualColors.matteAmbientGlow and 0x00FFFFFF)
-        val glowMid = (0x33 shl 24) or (dualColors.matteAmbientGlow and 0x00FFFFFF)
+        val glowCenter = ((if (hasActivePalette) 0x52 else 0x88) shl 24) or (dualColors.matteAmbientGlow and 0x00FFFFFF)
+        val glowMid = ((if (hasActivePalette) 0x22 else 0x33) shl 24) or (dualColors.matteAmbientGlow and 0x00FFFFFF)
         val glowEdge = dualColors.matteAmbientGlow and 0x00FFFFFF
         matteGlowPaint.shader = RadialGradient(
             wf * 0.35f,
@@ -412,7 +435,6 @@ class LibraryView(
         (createPlaylistBtn.background as? LiquidGlassDrawable)?.setContinuousTransparency(level)
         miniPlayerGlass.setContinuousTransparency(level)
         bottomScrubBar.setGlassTransparency(level)
-        listAdapter.setGlassTransparency(level)
     }
 
     fun setAccessibilityFlags(flags: LiquidGlassDrawable.AccessibilityFlags) {
@@ -450,6 +472,7 @@ class LibraryView(
     fun setAmoledMode(enabled: Boolean) {
         if (isAmoledMode == enabled) return
         isAmoledMode = enabled
+        rebuildMatteShaders(width, height)
         invalidate()
     }
 
@@ -1285,7 +1308,7 @@ class LibraryView(
             }
         }
 
-        listAdapter.submitEntries(entries, palette, activeTrackPath, dualColors.pureLiquidTint)
+        listAdapter.submitEntries(entries, palette, activeTrackPath)
         if (pendingStaggerEntrance && entries.isNotEmpty()) {
             pendingStaggerEntrance = false
             scheduleVisibleRowsStagger()
@@ -1476,7 +1499,7 @@ class LibraryView(
         for (item in accentTabViews) {
             item.setSelectedState(true, newPalette)
         }
-        listAdapter.updatePalette(newPalette, dualColors.pureLiquidTint)
+        listAdapter.updatePalette(newPalette)
     }
 
     private fun dp(value: Int): Int = (value * density).toInt()
@@ -1579,9 +1602,7 @@ class LibraryView(
 
         private var entries: List<ListEntry> = emptyList()
         private var palette: CoverPalette = CoverPaletteExtractor.defaultPalette()
-        private var pureLiquidColor: Int = palette.vividPrimary
         private var activeTrackPath: String? = null
-        private var transparencyLevel: Float = 0.5f
         private var accessibilityFlags: LiquidGlassDrawable.AccessibilityFlags =
             LiquidGlassDrawable.AccessibilityFlags()
         private var accentTintList: ColorStateList = ColorStateList.valueOf(palette.accentGlow)
@@ -1591,12 +1612,10 @@ class LibraryView(
         fun submitEntries(
             newEntries: List<ListEntry>,
             currentPalette: CoverPalette,
-            activePath: String?,
-            pureTint: Int
+            activePath: String?
         ) {
             entries = newEntries
             activeTrackPath = activePath
-            pureLiquidColor = pureTint
             if (palette != currentPalette) {
                 palette = currentPalette
                 accentTintList = ColorStateList.valueOf(currentPalette.accentGlow)
@@ -1604,8 +1623,7 @@ class LibraryView(
             notifyDataSetChanged()
         }
 
-        fun updatePalette(newPalette: CoverPalette, pureTint: Int) {
-            pureLiquidColor = pureTint
+        fun updatePalette(newPalette: CoverPalette) {
             if (palette != newPalette) {
                 palette = newPalette
                 accentTintList = ColorStateList.valueOf(newPalette.accentGlow)
@@ -1616,11 +1634,6 @@ class LibraryView(
         fun updateActiveTrack(path: String?) {
             if (activeTrackPath == path) return
             activeTrackPath = path
-            notifyDataSetChanged()
-        }
-
-        fun setGlassTransparency(level: Float) {
-            transparencyLevel = level
             notifyDataSetChanged()
         }
 
@@ -1636,13 +1649,20 @@ class LibraryView(
             val density = ctx.resources.displayMetrics.density
             val dp = { v: Int -> (v * density).toInt() }
             val cornerPx = LibraryLayoutSpec.ROW_CORNER_RADIUS_DP * density
+            val hairlinePx = (0.5f * density).toInt().coerceAtLeast(1)
 
-            val rowGlass = LiquidGlassDrawable(
-                ctx,
-                cornerRadiusDp = LibraryLayoutSpec.ROW_CORNER_RADIUS_DP,
-                initialPalette = palette,
-                rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP
-            )
+            val rowCardBg = GradientDrawable().apply {
+                setColor(LiquidGlassDrawable.LayerTokens.contentCardColor(isDarkMode = true, highContrast = accessibilityFlags.increaseContrast))
+                setStroke(
+                    hairlinePx,
+                    if (accessibilityFlags.increaseContrast) {
+                        LiquidGlassDrawable.LayerTokens.HIGH_CONTRAST_DARK_BORDER
+                    } else {
+                        LiquidGlassDrawable.LayerTokens.DARK_HAIRLINE
+                    }
+                )
+                cornerRadius = cornerPx
+            }
             val rowWrapper = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = RecyclerView.LayoutParams(
@@ -1651,7 +1671,7 @@ class LibraryView(
                 ).apply {
                     bottomMargin = dp(LibraryLayoutSpec.ROW_SPACING_DP.toInt())
                 }
-                background = rowGlass
+                background = rowCardBg
                 elevation = 0f
                 outlineProvider = object : ViewOutlineProvider() {
                     override fun getOutline(view: View, outline: Outline) {
@@ -1659,7 +1679,7 @@ class LibraryView(
                     }
                 }
                 clipToOutline = true
-                LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.WIDE, rowGlass)
+                LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.WIDE)
             }
 
             val row = LinearLayout(ctx).apply {
@@ -1730,7 +1750,7 @@ class LibraryView(
                 setColor(0x28FFFFFF)
                 cornerRadius = thumbRadiusPx
             }
-            val holder = EntryViewHolder(rowWrapper, rowGlass, iconBadge, primary, secondary, trailing, folderBadgeBg)
+            val holder = EntryViewHolder(rowWrapper, rowCardBg, hairlinePx, iconBadge, primary, secondary, trailing, folderBadgeBg)
             rowWrapper.setOnClickListener {
                 val pos = holder.bindingAdapterPosition
                 if (pos in entries.indices) {
@@ -1753,14 +1773,17 @@ class LibraryView(
             val isActive = entry is ListEntry.TrackEntry &&
                 !activeTrackPath.isNullOrBlank() &&
                 entry.track.path == activeTrackPath
-            holder.rowGlass.setPalette(palette)
-            holder.rowGlass.setPureLiquidColor(pureLiquidColor)
-            holder.rowGlass.setContinuousTransparency(transparencyLevel)
-            holder.rowGlass.setAccessibilityFlags(accessibilityFlags)
-            holder.rowGlass.applyRowTier(
-                if (isActive) LiquidGlassDrawable.SurfaceTier.ACTIVE_ROW
-                else LiquidGlassDrawable.SurfaceTier.INACTIVE_ROW
+            val cardColor = LiquidGlassDrawable.LayerTokens.contentCardColor(
+                isDarkMode = true,
+                highContrast = accessibilityFlags.increaseContrast
             )
+            holder.rowCardBg.setColor(cardColor)
+            val strokeColor = when {
+                accessibilityFlags.increaseContrast -> LiquidGlassDrawable.LayerTokens.HIGH_CONTRAST_DARK_BORDER
+                isActive -> (0x66 shl 24) or (palette.accentGlow and 0x00FFFFFF)
+                else -> LiquidGlassDrawable.LayerTokens.DARK_HAIRLINE
+            }
+            holder.rowCardBg.setStroke(holder.hairlinePx, strokeColor)
 
             when (entry) {
                 is ListEntry.TrackEntry -> {
@@ -1837,7 +1860,8 @@ class LibraryView(
 
         class EntryViewHolder(
             itemView: View,
-            val rowGlass: LiquidGlassDrawable,
+            val rowCardBg: GradientDrawable,
+            val hairlinePx: Int,
             val iconBadge: ImageView,
             val primary: TextView,
             val secondary: TextView,

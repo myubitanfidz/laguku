@@ -919,17 +919,43 @@ class MotionAndInteractiveUiTest {
     }
 
     @Test
-    fun libraryRows_haveNoDarkBoxContainerAndRestore073f749BaselineRowGeometryWith3TierGlass() {
+    fun libraryRows_enforceTwoLayerOpaqueContentCardsAndTranslucentActiveBackdrop() {
         val lvSource = File("src/main/kotlin/com/laguku/player/ui/library/LibraryView.kt").readText()
         assertFalse(lvSource.contains("topDissolutionEdge"))
         assertFalse(lvSource.contains("bottomDissolutionEdge"))
         assertTrue(lvSource.contains("listContainer.apply {\n            background = null") || lvSource.contains("listContainer.apply {\r\n            background = null"))
         assertTrue(lvSource.contains("bottomMargin = dp(LibraryLayoutSpec.ROW_SPACING_DP.toInt())"))
-        assertTrue(lvSource.contains("cornerRadiusDp = LibraryLayoutSpec.ROW_CORNER_RADIUS_DP"))
-        assertTrue(lvSource.contains("background = rowGlass"))
         assertTrue(lvSource.contains("isVerticalFadingEdgeEnabled = true"))
+
+        // Strict Two-Layer Separation: LibraryAdapter uses solid opaque Content Layer cards (14dp + DARK_HAIRLINE), never LiquidGlassDrawable
         val adapterSource = lvSource.substringAfter("private class LibraryAdapter")
-        assertFalse(adapterSource.contains("contentCardColor"))
+        assertTrue(adapterSource.contains("contentCardColor("))
+        assertTrue(adapterSource.contains("DARK_HAIRLINE"))
+        assertFalse("LibraryAdapter rows must stay on opaque Content Layer, not LiquidGlassDrawable", adapterSource.contains("LiquidGlassDrawable("))
+
+        // Functional Layer chrome keeps LiquidGlassDrawable exclusively on nav bar, mini player, search capsule, and header
+        assertTrue(lvSource.contains("miniPlayerGlass = LiquidGlassDrawable"))
+        assertTrue(lvSource.contains("searchCapsuleGlass = LiquidGlassDrawable"))
+        assertTrue(lvSource.contains("collectionGlass = LiquidGlassDrawable"))
+        assertTrue(lvSource.contains("utilitiesGlass = LiquidGlassDrawable"))
+
+        // Translucent active-track backdrop veil lets blurred album glow bleed behind bottom nav bar (except AMOLED)
+        val (activeTop, activeMid, activeBot) = LibraryView.LibraryBackdropMath.resolveStopAlphas(hasActivePalette = true, isAmoledMode = false)
+        assertEquals(0xCC, activeTop)
+        assertTrue(activeMid in 0xB8..0xCC)
+        assertTrue(activeBot < activeTop)
+        val (amoledTop, amoledMid, amoledBot) = LibraryView.LibraryBackdropMath.resolveStopAlphas(hasActivePalette = true, isAmoledMode = true)
+        assertEquals(0xFF, amoledTop)
+        assertEquals(0xFF, amoledMid)
+        assertEquals(0xFF, amoledBot)
+
+        // Optical clarity & 135-degree specular rim contrast on floating glass chrome
+        assertEquals(0.36f, LiquidGlassDrawable.GlassTokens.DEFAULT_CONTAINER_BASE_FRACTION, 0.0001f)
+        assertEquals(0.16f, LiquidGlassDrawable.GlassTokens.DEFAULT_LENS_BASE_FRACTION, 0.0001f)
+        assertEquals(0.36f, InteractiveGlassScrubView.DEFAULT_CONTAINER_BASE_FRACTION, 0.0001f)
+        assertEquals(0.16f, InteractiveGlassScrubView.DEFAULT_LENS_BASE_FRACTION, 0.0001f)
+        assertTrue(LiquidGlassDrawable.GlassTokens.SPECULAR_RIM_CONTRAST_BOOST > 1.3f)
+        assertTrue(LiquidGlassDrawable.LayerTokens.MIN_CONTINUOUS_ALPHA <= 0.16f)
     }
 
     @Test
