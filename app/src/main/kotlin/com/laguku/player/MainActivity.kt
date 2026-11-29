@@ -18,7 +18,6 @@ import android.os.SystemClock
 import android.view.View
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
@@ -86,19 +85,21 @@ import java.util.concurrent.atomic.AtomicInteger
 class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, PlaybackService.RouteListener {
 
     private lateinit var rootFrame: FrameLayout
-    private lateinit var backdropPrimary: ImageView
-    private lateinit var backdropSecondary: ImageView
     private lateinit var amoledOverlayView: View
     private lateinit var libraryView: LibraryView
     private lateinit var nowPlayingView: NowPlayingView
-    private lateinit var audioLabSheet: AudioLabSheetView
-    private lateinit var utilitiesSheet: LibraryUtilitiesSheetView
-    private lateinit var insightsSheet: InsightsSheetView
-    private lateinit var tapToSyncSheet: TapToSyncSheetView
+    private var audioLabSheet: AudioLabSheetView? = null
+    private var utilitiesSheet: LibraryUtilitiesSheetView? = null
+    private var insightsSheet: InsightsSheetView? = null
+    private var tapToSyncSheet: TapToSyncSheetView? = null
 
-    private var showingPrimaryBackdrop = true
+    private var lastSysInsetLeft: Int = 0
+    private var lastSysInsetRight: Int = 0
+    private var lastNavInsetBottom: Int = 0
     private var isNowPlayingVisible = false
     private var currentPalette: CoverPalette = CoverPaletteExtractor.defaultPalette()
+    private var reduceBrightEffectsEnabled: Boolean = false
+    private var sleepTimerEndElapsedMs: Long = 0L
 
     private val backgroundExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val artworkToken = AtomicInteger(0)
@@ -220,7 +221,10 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
 
     override fun onStart() {
         super.onStart()
+        val prefs = getSharedPreferences("laguku_prefs", Context.MODE_PRIVATE)
+        reduceBrightEffectsEnabled = prefs.getBoolean("reduce_bright_effects", false)
         currentAccessibilityFlags = LiquidGlassDrawable.LayerTokens.readSystemAccessibilityFlags(this)
+            .copy(reduceBrightEffects = reduceBrightEffectsEnabled)
         applyGlassSettingsToViews()
         TrackInstalledReceiver.addListener(trackInstalledListener)
         val latestInstall = TrackInstalledReceiver.latestEvent
@@ -257,10 +261,10 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         SpringAnimatorHelper.setHostActive(false)
         SpringAnimatorHelper.cancelSpring(nowPlayingView)
         SpringAnimatorHelper.cancelSpring(libraryView)
-        SpringAnimatorHelper.cancelSpring(audioLabSheet)
-        SpringAnimatorHelper.cancelSpring(utilitiesSheet)
-        SpringAnimatorHelper.cancelSpring(insightsSheet)
-        SpringAnimatorHelper.cancelSpring(tapToSyncSheet)
+        audioLabSheet?.let { SpringAnimatorHelper.cancelSpring(it) }
+        utilitiesSheet?.let { SpringAnimatorHelper.cancelSpring(it) }
+        insightsSheet?.let { SpringAnimatorHelper.cancelSpring(it) }
+        tapToSyncSheet?.let { SpringAnimatorHelper.cancelSpring(it) }
         lastDisplayCover = null
         playbackBinder?.getService()?.removeRouteListener(this)
         audioEngine?.removeListener(this)
@@ -478,14 +482,17 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
     override fun onOpenUtilitiesClicked() {
         val store = stateStore ?: return
         val mapper = clickMapper ?: return
-        utilitiesSheet.bindState(
+        val sheet = getOrCreateUtilitiesSheet()
+        sheet.bindState(
             minDurationEnabled = store.isMinDurationFilterEnabled(),
             alarmConfig = store.getMorningAlarm(),
             twsMappings = mapper.getAllMappings(),
             blacklistedFolders = store.getBlacklistedFolders(),
-            glassTransparencyLevel = currentTransparencyLevel
+            glassTransparencyLevel = currentTransparencyLevel,
+            reduceBrightEffects = reduceBrightEffectsEnabled,
+            sleepTimerMinutes = currentRemainingSleepMinutes()
         )
-        showSheet(utilitiesSheet)
+        showSheet(sheet)
     }
 
     override fun onEnqueueTrack(track: Track) {
@@ -535,14 +542,6 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             setBackgroundColor(currentPalette.deepBackdrop)
         }
 
-        backdropPrimary = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            alpha = 0f
-        }
-        backdropSecondary = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            alpha = 0f
-        }
         amoledOverlayView = View(this).apply {
             setBackgroundColor(0xFF000000.toInt())
             alpha = 0f
@@ -558,6 +557,7 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             setPlayerVisible(false)
             onOpenAudioLab = { openAudioLabSheet() }
             onToggleAmoled = { toggleAmoledNightMode() }
+            onSleepTimerUpdated = { endMs -> sleepTimerEndElapsedMs = endMs }
             onLiveLyricOffsetChanged = { track, offsetMs ->
                 if (track.path.isNotBlank()) {
                     stateStore?.setLyricOffsetMs(track.path, offsetMs)
@@ -581,8 +581,9 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             }
             onSearchOnlineLyrics = { track -> searchOnlineLyricsAsync(track) }
             onOpenTapToSync = { track, prefill ->
-                tapToSyncSheet.bindTrack(track, audioEngine, prefill)
-                showSheet(tapToSyncSheet)
+                val sheet = getOrCreateTapToSyncSheet()
+                sheet.bindTrack(track, audioEngine, prefill)
+                showSheet(sheet)
             }
             onShareLyricQuote = { track, lines ->
                 shareLyricQuoteCardAsync(track, lines)
@@ -616,10 +617,57 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             }
         }
 
-        audioLabSheet = AudioLabSheetView(this) {
-            hideSheet(audioLabSheet)
+        rootFrame.addView(amoledOverlayView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        rootFrame.addView(libraryView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        rootFrame.addView(nowPlayingView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
+            val statusTop = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
+            val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            lastSysInsetLeft = sysBars.left
+            lastSysInsetRight = sysBars.right
+            lastNavInsetBottom = navBars.bottom
+            libraryView.setPadding(sysBars.left, 0, sysBars.right, 0)
+            libraryView.applySystemInsets(statusTop, navBars.bottom)
+            nowPlayingView.setPadding(sysBars.left, 0, sysBars.right, 0)
+            nowPlayingView.applySystemInsets(statusTop, navBars.bottom)
+            audioLabSheet?.let {
+                it.setPadding(sysBars.left, 0, sysBars.right, 0)
+                it.applyBottomInset(navBars.bottom)
+            }
+            utilitiesSheet?.let {
+                it.setPadding(sysBars.left, 0, sysBars.right, 0)
+                it.applyBottomInset(navBars.bottom)
+            }
+            insightsSheet?.let {
+                it.setPadding(sysBars.left, 0, sysBars.right, 0)
+                it.applyBottomInset(navBars.bottom)
+            }
+            tapToSyncSheet?.let {
+                it.setPadding(sysBars.left, 0, sysBars.right, 0)
+                it.applyBottomInset(navBars.bottom)
+            }
+            insets
+        }
+    }
+
+    private fun <T : View> registerLazySheet(sheet: T, applyBottomInset: (Int) -> Unit): T {
+        sheet.visibility = View.GONE
+        sheet.setPadding(lastSysInsetLeft, 0, lastSysInsetRight, 0)
+        applyBottomInset(lastNavInsetBottom)
+        rootFrame.addView(sheet, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        return sheet
+    }
+
+    private fun getOrCreateAudioLabSheet(): AudioLabSheetView {
+        audioLabSheet?.let { return it }
+        val sheet = AudioLabSheetView(this) {
+            audioLabSheet?.let { hideSheet(it) }
         }.apply {
-            visibility = View.GONE
+            setPalette(currentPalette)
+            setGlassTransparency(currentTransparencyLevel)
+            setAccessibilityFlags(currentAccessibilityFlags)
             callbacks = object : AudioLabSheetView.Callbacks {
                 override fun onDspConfigChanged(config: AudioDspConfig) {
                     audioEngine?.updateDspConfig(config)
@@ -655,34 +703,62 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
 
                 override fun onJumpToChapter(startMs: Long) {
                     audioEngine?.seekTo(startMs)
-                    hideSheet(audioLabSheet)
+                    audioLabSheet?.let { hideSheet(it) }
+                }
+
+                override fun onSleepTimerMinutesChanged(minutes: Int) {
+                    applySleepTimerMinutes(minutes)
                 }
             }
         }
+        audioLabSheet = sheet
+        return registerLazySheet(sheet) { sheet.applyBottomInset(it) }
+    }
 
-        insightsSheet = InsightsSheetView(this) {
-            hideSheet(insightsSheet)
-        }.apply { visibility = View.GONE }
-
-        tapToSyncSheet = TapToSyncSheetView(this) {
-            hideSheet(tapToSyncSheet)
+    private fun getOrCreateInsightsSheet(): InsightsSheetView {
+        insightsSheet?.let { return it }
+        val sheet = InsightsSheetView(this) {
+            insightsSheet?.let { hideSheet(it) }
         }.apply {
-            visibility = View.GONE
+            setPalette(currentPalette)
+            setGlassTransparency(currentTransparencyLevel)
+            setAccessibilityFlags(currentAccessibilityFlags)
+        }
+        insightsSheet = sheet
+        return registerLazySheet(sheet) { sheet.applyBottomInset(it) }
+    }
+
+    private fun getOrCreateTapToSyncSheet(): TapToSyncSheetView {
+        tapToSyncSheet?.let { return it }
+        val sheet = TapToSyncSheetView(this) {
+            tapToSyncSheet?.let { hideSheet(it) }
+        }.apply {
+            setPalette(currentPalette)
+            setGlassTransparency(currentTransparencyLevel)
+            setAccessibilityFlags(currentAccessibilityFlags)
             onSaveLrc = { track, lrcContent ->
                 saveLyricsAndApply(track, lrcContent)
-                hideSheet(tapToSyncSheet)
+                tapToSyncSheet?.let { hideSheet(it) }
             }
         }
+        tapToSyncSheet = sheet
+        return registerLazySheet(sheet) { sheet.applyBottomInset(it) }
+    }
 
-        utilitiesSheet = LibraryUtilitiesSheetView(this) {
-            hideSheet(utilitiesSheet)
+    private fun getOrCreateUtilitiesSheet(): LibraryUtilitiesSheetView {
+        utilitiesSheet?.let { return it }
+        val sheet = LibraryUtilitiesSheetView(this) {
+            utilitiesSheet?.let { hideSheet(it) }
         }.apply {
-            visibility = View.GONE
+            setPalette(currentPalette)
+            setGlassTransparency(currentTransparencyLevel)
+            setAccessibilityFlags(currentAccessibilityFlags)
             callbacks = object : LibraryUtilitiesSheetView.Callbacks {
                 override fun onOpenInsights() {
                     val insights = stateStore?.getInsightsSummary() ?: return
-                    insightsSheet.bindInsights(insights)
-                    showSheet(insightsSheet)
+                    val insSheet = getOrCreateInsightsSheet()
+                    insSheet.bindInsights(insights)
+                    showSheet(insSheet)
                 }
 
                 override fun onToggleMinDurationFilter(enabled: Boolean) {
@@ -767,37 +843,46 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
                     stateStore?.setGlassTransparencyLevel(currentTransparencyLevel)
                     applyGlassSettingsToViews()
                 }
+
+                override fun onReduceBrightEffectsChanged(enabled: Boolean) {
+                    reduceBrightEffectsEnabled = enabled
+                    getSharedPreferences("laguku_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .putBoolean("reduce_bright_effects", enabled)
+                        .apply()
+                    currentAccessibilityFlags = currentAccessibilityFlags.copy(reduceBrightEffects = enabled)
+                    applyGlassSettingsToViews()
+                }
+
+                override fun onSleepTimerMinutesChanged(minutes: Int) {
+                    applySleepTimerMinutes(minutes)
+                }
             }
         }
+        utilitiesSheet = sheet
+        return registerLazySheet(sheet) { sheet.applyBottomInset(it) }
+    }
 
-        rootFrame.addView(backdropPrimary, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(backdropSecondary, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(amoledOverlayView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(libraryView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(nowPlayingView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(audioLabSheet, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(utilitiesSheet, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(insightsSheet, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        rootFrame.addView(tapToSyncSheet, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-
-        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
-            val statusTop = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
-            val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
-            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            libraryView.setPadding(sysBars.left, 0, sysBars.right, 0)
-            libraryView.applySystemInsets(statusTop, navBars.bottom)
-            nowPlayingView.setPadding(sysBars.left, 0, sysBars.right, 0)
-            nowPlayingView.applySystemInsets(statusTop, navBars.bottom)
-            audioLabSheet.setPadding(sysBars.left, 0, sysBars.right, 0)
-            audioLabSheet.applyBottomInset(navBars.bottom)
-            utilitiesSheet.setPadding(sysBars.left, 0, sysBars.right, 0)
-            utilitiesSheet.applyBottomInset(navBars.bottom)
-            insightsSheet.setPadding(sysBars.left, 0, sysBars.right, 0)
-            insightsSheet.applyBottomInset(navBars.bottom)
-            tapToSyncSheet.setPadding(sysBars.left, 0, sysBars.right, 0)
-            tapToSyncSheet.applyBottomInset(navBars.bottom)
-            insets
+    private fun applySleepTimerMinutes(minutes: Int) {
+        val eng = audioEngine
+        if (minutes <= 0) {
+            sleepTimerEndElapsedMs = 0L
+            eng?.cancelSleepTimer()
+        } else {
+            val durationMs = minutes * 60_000L
+            sleepTimerEndElapsedMs = SystemClock.elapsedRealtime() + durationMs
+            eng?.startSleepTimer(durationMs)
         }
+        nowPlayingView.syncSleepTimerEnd(sleepTimerEndElapsedMs)
+    }
+
+    private fun currentRemainingSleepMinutes(): Int {
+        val rem = sleepTimerEndElapsedMs - SystemClock.elapsedRealtime()
+        if (rem <= 0L) {
+            sleepTimerEndElapsedMs = 0L
+            return 0
+        }
+        return kotlin.math.ceil(rem / 60_000.0).toInt().coerceIn(1, 90)
     }
 
     private fun applyGlassSettingsToViews() {
@@ -805,14 +890,14 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         libraryView.setAccessibilityFlags(currentAccessibilityFlags)
         nowPlayingView.setGlassTransparency(currentTransparencyLevel)
         nowPlayingView.setAccessibilityFlags(currentAccessibilityFlags)
-        utilitiesSheet.setGlassTransparency(currentTransparencyLevel)
-        utilitiesSheet.setAccessibilityFlags(currentAccessibilityFlags)
-        audioLabSheet.setGlassTransparency(currentTransparencyLevel)
-        audioLabSheet.setAccessibilityFlags(currentAccessibilityFlags)
-        insightsSheet.setGlassTransparency(currentTransparencyLevel)
-        insightsSheet.setAccessibilityFlags(currentAccessibilityFlags)
-        tapToSyncSheet.setGlassTransparency(currentTransparencyLevel)
-        tapToSyncSheet.setAccessibilityFlags(currentAccessibilityFlags)
+        utilitiesSheet?.setGlassTransparency(currentTransparencyLevel)
+        utilitiesSheet?.setAccessibilityFlags(currentAccessibilityFlags)
+        audioLabSheet?.setGlassTransparency(currentTransparencyLevel)
+        audioLabSheet?.setAccessibilityFlags(currentAccessibilityFlags)
+        insightsSheet?.setGlassTransparency(currentTransparencyLevel)
+        insightsSheet?.setAccessibilityFlags(currentAccessibilityFlags)
+        tapToSyncSheet?.setGlassTransparency(currentTransparencyLevel)
+        tapToSyncSheet?.setAccessibilityFlags(currentAccessibilityFlags)
     }
 
     private fun openAudioLabSheet() {
@@ -820,21 +905,23 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         val route = binder.getActiveOutputRoute()
         val mgr = binder.getBluetoothManager()
         val lat = mgr.getProfileForRoute(route).lyricLatencyOffsetMs
-        audioLabSheet.bindState(audioEngine, route, mgr.getSettings(), lat)
-        showSheet(audioLabSheet)
+        val sheet = getOrCreateAudioLabSheet()
+        sheet.bindState(audioEngine, route, mgr.getSettings(), lat, currentRemainingSleepMinutes())
+        showSheet(sheet)
     }
 
     private fun anchorForSheet(sheet: View): View? {
         return when (sheet) {
             audioLabSheet -> nowPlayingView.getAudioLabAnchorView()
             utilitiesSheet -> libraryView.getUtilitiesAnchorView()
-            insightsSheet -> utilitiesSheet.getInsightsAnchorView()
+            insightsSheet -> utilitiesSheet?.getInsightsAnchorView()
             tapToSyncSheet -> nowPlayingView.getTapToSyncAnchorView()
             else -> null
         }
     }
 
     private fun showSheet(sheet: View) {
+        sheet.bringToFront()
         SpringAnimatorHelper.springMorphReveal(sheet, anchorForSheet(sheet), rootFrame)
     }
 
@@ -859,20 +946,20 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
     }
 
     private fun handleBackNavigation(): Boolean {
-        if (audioLabSheet.visibility == View.VISIBLE) {
-            hideSheet(audioLabSheet)
+        audioLabSheet?.takeIf { it.visibility == View.VISIBLE }?.let {
+            hideSheet(it)
             return true
         }
-        if (insightsSheet.visibility == View.VISIBLE) {
-            hideSheet(insightsSheet)
+        insightsSheet?.takeIf { it.visibility == View.VISIBLE }?.let {
+            hideSheet(it)
             return true
         }
-        if (utilitiesSheet.visibility == View.VISIBLE) {
-            hideSheet(utilitiesSheet)
+        utilitiesSheet?.takeIf { it.visibility == View.VISIBLE }?.let {
+            hideSheet(it)
             return true
         }
-        if (tapToSyncSheet.visibility == View.VISIBLE) {
-            hideSheet(tapToSyncSheet)
+        tapToSyncSheet?.takeIf { it.visibility == View.VISIBLE }?.let {
+            hideSheet(it)
             return true
         }
         if (isNowPlayingVisible) {
@@ -1088,8 +1175,6 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         nowPlayingView.setAmoledMode(enabled, animate = animate)
         libraryView.setAmoledMode(enabled)
 
-        backdropPrimary.visibility = View.VISIBLE
-        backdropSecondary.visibility = View.VISIBLE
         amoledOverlayView.visibility = View.VISIBLE
 
         if (!animate || SpringAnimatorHelper.isReducedMotionEnabled(this)) {
@@ -1098,8 +1183,6 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             amoledOverlayView.alpha = SpringAnimatorHelper.AmoledTransitionMath.computeOverlayAlpha(target)
             if (enabled) {
                 rootFrame.setBackgroundColor(0xFF000000.toInt())
-                backdropPrimary.visibility = View.GONE
-                backdropSecondary.visibility = View.GONE
             } else {
                 rootFrame.setBackgroundColor(currentPalette.deepBackdrop)
                 amoledOverlayView.visibility = View.GONE
@@ -1124,8 +1207,6 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             onEnd = {
                 if (amoledNightMode) {
                     rootFrame.setBackgroundColor(0xFF000000.toInt())
-                    backdropPrimary.visibility = View.GONE
-                    backdropSecondary.visibility = View.GONE
                 } else {
                     amoledOverlayView.visibility = View.GONE
                 }
@@ -1217,7 +1298,7 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         )
     }
 
-    // --- Background Processing (64x64 StackBlur + Palette + LRC + Waveform) ---
+    // --- Background Processing (64x64 Micro-Cover Palette Extraction + LRC + Waveform) ---
 
     private fun processTrackArtworkAndLyricsAsync(track: Track?) {
         if (track == null || track.path.isBlank()) {
@@ -1225,7 +1306,6 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             lastDisplayCover = null
             applyPaletteAndBackdrop(
                 CoverPaletteExtractor.defaultPalette(),
-                null,
                 null,
                 NowPlayingView.AmbientMeshMath.defaultMeshPalette()
             )
@@ -1251,7 +1331,6 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             val artBytes = embedded?.artworkBytes ?: file.parentFile?.let { BinaryTagReader.readArtworkSidecar(it) }
 
             val microBitmap = StackBlur.decodeMicroCover(artBytes, targetSize = 64)
-            val blurredBackdrop = microBitmap?.let { StackBlur.createBlurredBackdrop(it, radius = 12) }
             val palette: CoverPalette
             val meshPalette: NowPlayingView.AmbientMeshMath.MeshPalette
             if (microBitmap != null) {
@@ -1259,6 +1338,9 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
                 val microPixels = IntArray(microBitmap.width * microBitmap.height)
                 microBitmap.getPixels(microPixels, 0, microBitmap.width, 0, 0, microBitmap.width, microBitmap.height)
                 meshPalette = NowPlayingView.AmbientMeshMath.extractMeshPaletteFromPixels(microPixels)
+                if (!microBitmap.isRecycled) {
+                    microBitmap.recycle()
+                }
             } else {
                 palette = CoverPaletteExtractor.defaultPalette()
                 meshPalette = NowPlayingView.AmbientMeshMath.defaultMeshPalette()
@@ -1268,13 +1350,9 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             } else {
                 null
             }
-            if (microBitmap != null && microBitmap !== displayCover && !microBitmap.isRecycled) {
-                microBitmap.recycle()
-            }
 
             runOnUiThread {
                 if (isDestroyed || artworkToken.get() != token) {
-                    blurredBackdrop?.recycle()
                     displayCover?.recycle()
                     return@runOnUiThread
                 }
@@ -1282,7 +1360,7 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
                 lastDisplayCover = displayCover
                 nowPlayingView.setLyrics(parsedLyrics)
                 nowPlayingView.setWaveform(waveform)
-                applyPaletteAndBackdrop(palette, blurredBackdrop, displayCover, meshPalette)
+                applyPaletteAndBackdrop(palette, displayCover, meshPalette)
                 libraryView.updateMiniPlayer(track, audioEngine?.isPlaying() == true, displayCover)
             }
         }
@@ -1290,7 +1368,6 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
 
     private fun applyPaletteAndBackdrop(
         palette: CoverPalette,
-        blurredBackdrop: Bitmap?,
         displayCover: Bitmap?,
         meshPalette: NowPlayingView.AmbientMeshMath.MeshPalette = NowPlayingView.AmbientMeshMath.fromCoverPalette(palette)
     ) {
@@ -1298,22 +1375,17 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         currentPalette = palette
         if (amoledNightMode) {
             rootFrame.setBackgroundColor(0xFF000000.toInt())
-            blurredBackdrop?.recycle()
         } else {
             SpringAnimatorHelper.animateBackgroundColor(rootFrame, previousBackdropColor, palette.deepBackdrop)
-            val incoming = if (showingPrimaryBackdrop) backdropSecondary else backdropPrimary
-            val outgoing = if (showingPrimaryBackdrop) backdropPrimary else backdropSecondary
-            showingPrimaryBackdrop = !showingPrimaryBackdrop
-            SpringAnimatorHelper.crossfadeBackdrop(incoming, outgoing, blurredBackdrop)
         }
         nowPlayingView.setPalette(palette)
         nowPlayingView.setAmbientMeshPalette(meshPalette)
         nowPlayingView.setCoverArtwork(displayCover)
         libraryView.setPalette(palette)
-        audioLabSheet.setPalette(palette)
-        utilitiesSheet.setPalette(palette)
-        insightsSheet.setPalette(palette)
-        tapToSyncSheet.setPalette(palette)
+        audioLabSheet?.setPalette(palette)
+        utilitiesSheet?.setPalette(palette)
+        insightsSheet?.setPalette(palette)
+        tapToSyncSheet?.setPalette(palette)
     }
 
     // --- Online Lyrics (LRCLIB) & Offline Tap-to-Sync Persistence ---

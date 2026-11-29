@@ -32,9 +32,12 @@ import com.laguku.player.model.CoverPalette
 import com.laguku.player.service.ActiveOutputRoute
 import com.laguku.player.service.BluetoothSettings
 import com.laguku.player.ui.glass.CoverPaletteExtractor
+import com.laguku.player.ui.glass.ElasticPullCapsuleView
 import com.laguku.player.ui.glass.LiquidGlassDrawable
 import com.laguku.player.ui.motion.LiquidGlassPressAnimator
 import com.laguku.player.ui.motion.SpringAnimatorHelper
+import java.util.Calendar
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -61,6 +64,7 @@ class AudioLabSheetView(
         fun onSetAbStart()
         fun onSetAbEnd()
         fun onJumpToChapter(startMs: Long)
+        fun onSleepTimerMinutesChanged(minutes: Int) {}
     }
 
     var callbacks: Callbacks? = null
@@ -74,6 +78,7 @@ class AudioLabSheetView(
     private var btDeviceLatencyMs: Long = -180L
     private var activeRoute: ActiveOutputRoute? = null
     private var audioEngine: AudioEngine? = null
+    private var sleepTimerMinutes: Int = 0
 
     private val sheetCard = LinearLayout(context)
     private val sheetGlass = LiquidGlassDrawable(context, 24f)
@@ -114,12 +119,14 @@ class AudioLabSheetView(
         engine: AudioEngine?,
         route: ActiveOutputRoute?,
         bt: BluetoothSettings,
-        deviceLatencyMs: Long
+        deviceLatencyMs: Long,
+        sleepTimerMinutes: Int = 0
     ) {
         audioEngine = engine
         activeRoute = route
         btSettings = bt
         btDeviceLatencyMs = deviceLatencyMs
+        this.sleepTimerMinutes = sleepTimerMinutes.coerceIn(0, 90)
         dspConfig = engine?.getDspConfig() ?: AudioDspConfig()
         routeBanner.text = route?.let { "Rute Aktif: ${it.displayName} (${it.type.name})" } ?: "Rute Aktif: Speaker"
         renderActiveTab()
@@ -450,6 +457,79 @@ class AudioLabSheetView(
     }
 
     private fun renderTempoLoopTab() {
+        // Elastic Pull-to-Stretch Capsule for Vocal Tempo (0.75x .. 1.50x)
+        bodyContainer.addView(TextView(context).apply {
+            text = "Tempo Vokal (Tarik Elastis)"
+            setTextColor(0xCCFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(0, dp(2), 0, dp(4))
+        })
+        val tempoCapsule = ElasticPullCapsuleView(context).apply {
+            setAccentColor(palette.accentGlow)
+            configure(
+                minValue = 0.75f,
+                maxValue = 1.50f,
+                step = 0.05f,
+                initialValue = dspConfig.speed.coerceIn(0.75f, 1.50f),
+                pixelsPerStepDp = 9f,
+                valueFormatter = { v -> String.format(Locale.US, "%.2f\u00D7", v) },
+                previewFormatter = { v -> ElasticPullCapsuleView.ElasticPullMath.formatTempoPreview(v) }
+            )
+            onValuePreviewChanged = { nextSpeed ->
+                dspConfig = dspConfig.copy(speed = nextSpeed)
+                callbacks?.onDspConfigChanged(dspConfig)
+            }
+            onValueCommitted = { nextSpeed ->
+                dspConfig = dspConfig.copy(speed = nextSpeed)
+                callbacks?.onDspConfigChanged(dspConfig)
+            }
+            onTap = {
+                setValue(1.00f, notify = true)
+            }
+        }
+        bodyContainer.addView(tempoCapsule, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(8)
+        })
+
+        // Elastic Pull-to-Stretch Capsule for Sleep Timer (0 .. 90 min)
+        val cal = Calendar.getInstance()
+        val nowH = cal.get(Calendar.HOUR_OF_DAY)
+        val nowM = cal.get(Calendar.MINUTE)
+        bodyContainer.addView(TextView(context).apply {
+            text = "Timer Tidur (Tarik Elastis)"
+            setTextColor(0xCCFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(0, dp(2), 0, dp(4))
+        })
+        val sleepCapsule = ElasticPullCapsuleView(context).apply {
+            setAccentColor(palette.accentGlow)
+            configure(
+                minValue = 0f,
+                maxValue = 90f,
+                step = 5f,
+                initialValue = sleepTimerMinutes.toFloat(),
+                pixelsPerStepDp = 7.5f,
+                valueFormatter = { v -> if (v.roundToInt() <= 0) "Off" else "${v.roundToInt()} min" },
+                previewFormatter = { v ->
+                    ElasticPullCapsuleView.ElasticPullMath.formatSleepTimerPreview(v.roundToInt(), nowH, nowM)
+                }
+            )
+            onValueCommitted = { mins ->
+                val m = mins.roundToInt().coerceIn(0, 90)
+                sleepTimerMinutes = m
+                callbacks?.onSleepTimerMinutesChanged(m)
+            }
+            onTap = {
+                val next = if (sleepTimerMinutes > 0) 0 else 30
+                setValue(next.toFloat(), notify = true)
+            }
+        }
+        bodyContainer.addView(sleepCapsule, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(8)
+        })
+
         addSliderRow(
             label = "Kecepatan",
             initialValueText = String.format(java.util.Locale.US, "%.2fx", dspConfig.speed),

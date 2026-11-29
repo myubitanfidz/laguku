@@ -684,6 +684,15 @@ class LiquidGlassDrawable(
 
     fun getAccessibilityFlags(): AccessibilityFlags = accessibilityFlags
 
+    fun setReduceBrightEffects(enabled: Boolean) {
+        if (accessibilityFlags.reduceBrightEffects == enabled) return
+        accessibilityFlags = accessibilityFlags.copy(reduceBrightEffects = enabled)
+        applyPaletteColors()
+        rebuildShaders(bounds)
+        updateIlluminationMatrices()
+        invalidateSelf()
+    }
+
     fun getSurfaceScale(): GlassSurfaceScale = surfaceScale
 
     fun getGlassVariant(): GlassVariant = glassVariant
@@ -881,7 +890,13 @@ class LiquidGlassDrawable(
 
     private fun updateIlluminationMatrices() {
         val isLightPolarity = BezelOpticsMath.resolvePolarityIsLight(surfaceScale, backdropLuminance, defaultLightMode)
-        val peakAlpha = if (isLightPolarity) 0.55f else 0.32f
+        val peakAlpha = if (isLightPolarity) {
+            GlassTokens.FINGERTIP_PEAK_ALPHA_LIGHT
+        } else {
+            GlassTokens.FINGERTIP_PEAK_ALPHA_DARK
+        }
+        val effRim = GlassTokens.resolveEffectiveRimIntensity(rimIntensity, accessibilityFlags)
+        val glowRimScale = 0.65f + 0.35f * effRim
         val sizeRef = maxOf(fillRect.width(), fillRect.height()).coerceAtLeast(48f)
 
         if (illuminationIntensity > 0.005f) {
@@ -889,7 +904,7 @@ class LiquidGlassDrawable(
             illuminationMatrix.setScale(radius, radius)
             illuminationMatrix.postTranslate(illuminationX, illuminationY)
             illuminationShader.setLocalMatrix(illuminationMatrix)
-            illuminationPaint.alpha = (drawableAlpha * peakAlpha * illuminationIntensity * materializationProgress)
+            illuminationPaint.alpha = (drawableAlpha * peakAlpha * glowRimScale * illuminationIntensity * materializationProgress)
                 .roundToInt().coerceIn(0, 255)
         } else {
             illuminationPaint.alpha = 0
@@ -900,7 +915,7 @@ class LiquidGlassDrawable(
             neighborBleedMatrix.setScale(radius, radius)
             neighborBleedMatrix.postTranslate(neighborBleedX, neighborBleedY)
             neighborBleedShader.setLocalMatrix(neighborBleedMatrix)
-            neighborBleedPaint.alpha = (drawableAlpha * peakAlpha * 0.65f * neighborBleedIntensity * materializationProgress)
+            neighborBleedPaint.alpha = (drawableAlpha * peakAlpha * 0.65f * glowRimScale * neighborBleedIntensity * materializationProgress)
                 .roundToInt().coerceIn(0, 255)
         } else {
             neighborBleedPaint.alpha = 0
@@ -1115,11 +1130,14 @@ class LiquidGlassDrawable(
         val bottom = bounds.bottom.toFloat()
         val sheenBottom = top + bounds.height() * 0.45f
         val mat = materializationProgress.coerceIn(0f, 1f)
+        val isLightPolarity = BezelOpticsMath.resolvePolarityIsLight(surfaceScale, backdropLuminance, defaultLightMode)
+        val effRim = GlassTokens.resolveEffectiveRimIntensity(rimIntensity, accessibilityFlags)
+        val sheenRimScale = 0.55f + 0.45f * effRim
 
         val sheenTopAlpha = if (accessibilityFlags.increaseContrast || accessibilityFlags.reduceTransparency) {
             0
         } else {
-            (0x2E * mat * sheenScale).roundToInt().coerceIn(0, 255)
+            (0x2E * mat * sheenScale * sheenRimScale).roundToInt().coerceIn(0, 255)
         }
         val sheenTop = (sheenTopAlpha shl 24) or 0xFFFFFF
         sheenPaint.shader = LinearGradient(
@@ -1132,8 +1150,6 @@ class LiquidGlassDrawable(
             Shader.TileMode.CLAMP
         )
 
-        val isLightPolarity = BezelOpticsMath.resolvePolarityIsLight(surfaceScale, backdropLuminance, defaultLightMode)
-        val effRim = GlassTokens.resolveEffectiveRimIntensity(rimIntensity, accessibilityFlags)
         if (accessibilityFlags.increaseContrast) {
             rimPaint.shader = null
             rimPaint.color = LayerTokens.HIGH_CONTRAST_DARK_BORDER

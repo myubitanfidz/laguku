@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Outline
@@ -37,8 +36,8 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.ItemTouchHelper
-import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.laguku.player.R
 import com.laguku.player.data.LibraryScanner
@@ -190,10 +189,6 @@ class LibraryView(
 
     private val matteBgPaint = Paint()
     private val matteGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val matteGrainPaint = Paint().apply {
-        alpha = 12
-        shader = createProceduralGrainShader()
-    }
 
     private var allTracks: List<Track> = emptyList()
     private var folders: List<FolderNode> = emptyList()
@@ -376,7 +371,6 @@ class LibraryView(
         }
         canvas.drawRect(0f, 0f, w, h, matteBgPaint)
         canvas.drawRect(0f, 0f, w, h, matteGlowPaint)
-        canvas.drawRect(0f, 0f, w, h, matteGrainPaint)
     }
 
     private fun rebuildMatteShaders(w: Int, h: Int) {
@@ -407,20 +401,6 @@ class LibraryView(
             floatArrayOf(0f, 0.52f, 1f),
             Shader.TileMode.CLAMP
         )
-    }
-
-    private fun createProceduralGrainShader(): BitmapShader {
-        val dim = 64
-        val bmp = Bitmap.createBitmap(dim, dim, Bitmap.Config.ARGB_8888)
-        val pixels = IntArray(dim * dim)
-        var state = 0x5A17C3L
-        for (i in pixels.indices) {
-            state = state * 6364136223846793005L + 1442695040888963407L
-            val luma = ((state ushr 56) and 0xFFL).toInt()
-            pixels[i] = (0xFF shl 24) or (luma shl 16) or (luma shl 8) or luma
-        }
-        bmp.setPixels(pixels, 0, dim, 0, 0, dim, dim)
-        return BitmapShader(bmp, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
     }
 
     fun setGlassTransparency(level: Float) {
@@ -658,9 +638,16 @@ class LibraryView(
         headerRow.addView(utilitiesBtn, LinearLayout.LayoutParams(btnH, btnH).apply { marginStart = btnGap })
         contentColumn.addView(headerRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        // 2. Full-height RecyclerView + Swipe-to-Queue + Empty + Permission Card
+        // 2. Full-height RecyclerView (1-col rows / 2-col Album Grid) + Swipe-to-Queue + Empty + Permission Card
+        val gridLayoutManager = GridLayoutManager(context, 2).apply {
+            spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+                override fun getSpanSize(position: Int): Int {
+                    return if (listAdapter.getItemViewType(position) == LibraryAdapter.VIEW_TYPE_ALBUM_GRID) 1 else 2
+                }
+            }
+        }
         recyclerView.apply {
-            layoutManager = LinearLayoutManager(context)
+            layoutManager = gridLayoutManager
             adapter = listAdapter
             itemAnimator = null
             background = null
@@ -1309,6 +1296,21 @@ class LibraryView(
         }
 
         listAdapter.submitEntries(entries, palette, activeTrackPath)
+        if (drillTracks != null && !drillDownTitle.isNullOrBlank()) {
+            headerSubtitleView.text = "${drillDownTitle} \u2022 ${context.getString(R.string.songs_count_fmt, drillTracks.size)}"
+            headerSubtitleView.visibility = View.VISIBLE
+        } else if (entries.isNotEmpty()) {
+            headerSubtitleView.text = when (activeTab) {
+                Tab.SONGS -> context.getString(R.string.songs_count_fmt, entries.size)
+                Tab.ALBUMS -> "${entries.size} album"
+                Tab.ARTISTS -> "${entries.size} artis"
+                Tab.FOLDERS -> "${entries.size} folder"
+                Tab.PLAYLISTS -> "${entries.size} playlist"
+            }
+            headerSubtitleView.visibility = View.VISIBLE
+        } else {
+            headerSubtitleView.visibility = View.GONE
+        }
         if (pendingStaggerEntrance && entries.isNotEmpty()) {
             pendingStaggerEntrance = false
             scheduleVisibleRowsStagger()
@@ -1606,6 +1608,11 @@ class LibraryView(
         private var accessibilityFlags: LiquidGlassDrawable.AccessibilityFlags =
             LiquidGlassDrawable.AccessibilityFlags()
         private var accentTintList: ColorStateList = ColorStateList.valueOf(palette.accentGlow)
+        private var activeRowCardColor: Int = blendCardAccent(
+            LiquidGlassDrawable.LayerTokens.DARK_ELEVATED_CARD,
+            palette.accentGlow,
+            0.13f
+        )
 
         fun getEntryOrNull(position: Int): ListEntry? = entries.getOrNull(position)
 
@@ -1619,6 +1626,11 @@ class LibraryView(
             if (palette != currentPalette) {
                 palette = currentPalette
                 accentTintList = ColorStateList.valueOf(currentPalette.accentGlow)
+                activeRowCardColor = blendCardAccent(
+                    LiquidGlassDrawable.LayerTokens.DARK_ELEVATED_CARD,
+                    currentPalette.accentGlow,
+                    0.13f
+                )
             }
             notifyDataSetChanged()
         }
@@ -1627,6 +1639,11 @@ class LibraryView(
             if (palette != newPalette) {
                 palette = newPalette
                 accentTintList = ColorStateList.valueOf(newPalette.accentGlow)
+                activeRowCardColor = blendCardAccent(
+                    LiquidGlassDrawable.LayerTokens.DARK_ELEVATED_CARD,
+                    newPalette.accentGlow,
+                    0.13f
+                )
             }
             notifyDataSetChanged()
         }
@@ -1644,12 +1661,98 @@ class LibraryView(
 
         override fun getItemCount(): Int = entries.size
 
+        override fun getItemViewType(position: Int): Int {
+            return if (entries.getOrNull(position) is ListEntry.AlbumEntry) {
+                VIEW_TYPE_ALBUM_GRID
+            } else {
+                VIEW_TYPE_ROW
+            }
+        }
+
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): EntryViewHolder {
             val ctx = parent.context
             val density = ctx.resources.displayMetrics.density
             val dp = { v: Int -> (v * density).toInt() }
             val cornerPx = LibraryLayoutSpec.ROW_CORNER_RADIUS_DP * density
             val hairlinePx = (0.5f * density).toInt().coerceAtLeast(1)
+
+            if (viewType == VIEW_TYPE_ALBUM_GRID) {
+                val cardBg = GradientDrawable().apply {
+                    setColor(LiquidGlassDrawable.LayerTokens.contentCardColor(isDarkMode = true, highContrast = accessibilityFlags.increaseContrast))
+                    setStroke(
+                        hairlinePx,
+                        if (accessibilityFlags.increaseContrast) {
+                            LiquidGlassDrawable.LayerTokens.HIGH_CONTRAST_DARK_BORDER
+                        } else {
+                            LiquidGlassDrawable.LayerTokens.DARK_HAIRLINE
+                        }
+                    )
+                    cornerRadius = cornerPx
+                }
+                val card = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = GridLayoutManager.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        marginStart = dp(3)
+                        marginEnd = dp(3)
+                        bottomMargin = dp(LibraryLayoutSpec.ROW_SPACING_DP.toInt())
+                    }
+                    background = cardBg
+                    elevation = 0f
+                    outlineProvider = object : ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: Outline) {
+                            outline.setRoundRect(0, 0, view.width, view.height, cornerPx)
+                        }
+                    }
+                    clipToOutline = true
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.WIDE)
+                }
+                val artRadiusPx = LibraryLayoutSpec.ROW_THUMB_RADIUS_DP * density
+                val artView = SquareCoverImageView(ctx).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    outlineProvider = object : ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: Outline) {
+                            outline.setRoundRect(0, 0, view.width, view.height, artRadiusPx)
+                        }
+                    }
+                    clipToOutline = true
+                }
+                val title = TextView(ctx).apply {
+                    setTextColor(0xFFFFFFFF.toInt())
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    typeface = TYPEFACE_MEDIUM
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(8), 0, dp(2))
+                }
+                val meta = TextView(ctx).apply {
+                    setTextColor(0xB3FFFFFF.toInt())
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    fontFeatureSettings = "tnum"
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                card.addView(artView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                card.addView(title, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                card.addView(meta, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+                val holder = AlbumGridViewHolder(card, cardBg, hairlinePx, artView, title, meta)
+                card.setOnClickListener {
+                    val pos = holder.bindingAdapterPosition
+                    if (pos in entries.indices) onEntryClick(entries[pos])
+                }
+                card.setOnLongClickListener {
+                    val pos = holder.bindingAdapterPosition
+                    if (pos in entries.indices) {
+                        onEntryLongClick(entries[pos])
+                        true
+                    } else false
+                }
+                return holder
+            }
 
             val rowCardBg = GradientDrawable().apply {
                 setColor(LiquidGlassDrawable.LayerTokens.contentCardColor(isDarkMode = true, highContrast = accessibilityFlags.increaseContrast))
@@ -1665,7 +1768,7 @@ class LibraryView(
             }
             val rowWrapper = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
-                layoutParams = RecyclerView.LayoutParams(
+                layoutParams = GridLayoutManager.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
@@ -1731,6 +1834,20 @@ class LibraryView(
             textCol.addView(primary)
             textCol.addView(secondary)
 
+            val codecBadgeBg = GradientDrawable().apply {
+                setColor(0x20FFFFFF)
+                cornerRadius = 6f * density
+            }
+            val codecBadge = TextView(ctx).apply {
+                setTextColor(0xCCFFFFFF.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                typeface = TYPEFACE_BOLD
+                background = codecBadgeBg
+                setPadding(dp(5), dp(2), dp(5), dp(2))
+                maxLines = 1
+                visibility = View.GONE
+            }
+
             val trailing = TextView(ctx).apply {
                 setTextColor(0x99FFFFFF.toInt())
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, LibraryLayoutSpec.ROW_DURATION_SP)
@@ -1742,6 +1859,9 @@ class LibraryView(
             val thumbPx = dp(LibraryLayoutSpec.ROW_THUMB_SIZE_DP.toInt())
             row.addView(iconBadge, LinearLayout.LayoutParams(thumbPx, thumbPx))
             row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(codecBadge, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            })
             row.addView(trailing, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
 
             rowWrapper.addView(row, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
@@ -1750,7 +1870,7 @@ class LibraryView(
                 setColor(0x28FFFFFF)
                 cornerRadius = thumbRadiusPx
             }
-            val holder = EntryViewHolder(rowWrapper, rowCardBg, hairlinePx, iconBadge, primary, secondary, trailing, folderBadgeBg)
+            val holder = RowViewHolder(rowWrapper, rowCardBg, hairlinePx, iconBadge, primary, secondary, codecBadge, trailing, folderBadgeBg)
             rowWrapper.setOnClickListener {
                 val pos = holder.bindingAdapterPosition
                 if (pos in entries.indices) {
@@ -1768,15 +1888,46 @@ class LibraryView(
         }
 
         override fun onBindViewHolder(holder: EntryViewHolder, position: Int) {
-            val badgePad = (9f * holder.itemView.resources.displayMetrics.density).toInt()
             val entry = entries[position]
+            if (holder is AlbumGridViewHolder && entry is ListEntry.AlbumEntry) {
+                val cardColor = LiquidGlassDrawable.LayerTokens.contentCardColor(
+                    isDarkMode = true,
+                    highContrast = accessibilityFlags.increaseContrast
+                )
+                holder.cardBg.setColor(cardColor)
+                holder.cardBg.setStroke(
+                    holder.hairlinePx,
+                    if (accessibilityFlags.increaseContrast) {
+                        LiquidGlassDrawable.LayerTokens.HIGH_CONTRAST_DARK_BORDER
+                    } else {
+                        LiquidGlassDrawable.LayerTokens.DARK_HAIRLINE
+                    }
+                )
+                val repTrack = entry.group.tracks.firstOrNull()
+                if (repTrack != null) {
+                    TrackThumbnailLoader.bind(holder.iconBadge, repTrack, onThumbDecoded)
+                } else {
+                    holder.iconBadge.tag = null
+                    holder.iconBadge.setImageResource(R.drawable.ic_default_album_cover)
+                }
+                holder.title.text = entry.group.name
+                holder.bindAlbumMeta(entry.group.artist, entry.group.tracks.size)
+                return
+            }
+            if (holder !is RowViewHolder) return
+
+            val badgePad = (9f * holder.itemView.resources.displayMetrics.density).toInt()
             val isActive = entry is ListEntry.TrackEntry &&
                 !activeTrackPath.isNullOrBlank() &&
                 entry.track.path == activeTrackPath
-            val cardColor = LiquidGlassDrawable.LayerTokens.contentCardColor(
-                isDarkMode = true,
-                highContrast = accessibilityFlags.increaseContrast
-            )
+            val cardColor = if (isActive && !accessibilityFlags.increaseContrast) {
+                activeRowCardColor
+            } else {
+                LiquidGlassDrawable.LayerTokens.contentCardColor(
+                    isDarkMode = true,
+                    highContrast = accessibilityFlags.increaseContrast
+                )
+            }
             holder.rowCardBg.setColor(cardColor)
             val strokeColor = when {
                 accessibilityFlags.increaseContrast -> LiquidGlassDrawable.LayerTokens.HIGH_CONTRAST_DARK_BORDER
@@ -1796,9 +1947,18 @@ class LibraryView(
                     holder.primary.text = entry.displayTitle
                     holder.primary.setTextColor(if (isActive) palette.accentGlow else 0xFFFFFFFF.toInt())
                     holder.secondary.text = entry.displayArtist
+                    val badgeLabel = resolveCodecBadgeLabel(t.path)
+                    if (badgeLabel.isEmpty()) {
+                        holder.codecBadge.visibility = View.GONE
+                    } else {
+                        holder.codecBadge.text = badgeLabel
+                        holder.codecBadge.setTextColor(if (isActive) palette.accentGlow else 0xCCFFFFFF.toInt())
+                        holder.codecBadge.visibility = View.VISIBLE
+                    }
                     holder.bindDuration(t.durationMs)
                 }
                 is ListEntry.FolderEntry -> {
+                    holder.codecBadge.visibility = View.GONE
                     holder.iconBadge.tag = null
                     if (holder.iconBadge.background !== holder.folderBadgeBg) {
                         holder.iconBadge.background = holder.folderBadgeBg
@@ -1813,6 +1973,7 @@ class LibraryView(
                     holder.bindCount(entry.node.tracks.size)
                 }
                 is ListEntry.AlbumEntry -> {
+                    holder.codecBadge.visibility = View.GONE
                     if (holder.iconBadge.background != null) holder.iconBadge.background = null
                     holder.iconBadge.scaleType = ImageView.ScaleType.CENTER_CROP
                     holder.iconBadge.setPadding(0, 0, 0, 0)
@@ -1830,6 +1991,7 @@ class LibraryView(
                     holder.bindCount(entry.group.tracks.size)
                 }
                 is ListEntry.ArtistEntry -> {
+                    holder.codecBadge.visibility = View.GONE
                     holder.iconBadge.tag = null
                     if (holder.iconBadge.background != null) holder.iconBadge.background = null
                     holder.iconBadge.scaleType = ImageView.ScaleType.CENTER_CROP
@@ -1842,6 +2004,7 @@ class LibraryView(
                     holder.bindCount(entry.group.tracks.size)
                 }
                 is ListEntry.PlaylistEntry -> {
+                    holder.codecBadge.visibility = View.GONE
                     holder.iconBadge.tag = null
                     if (holder.iconBadge.background !== holder.folderBadgeBg) {
                         holder.iconBadge.background = holder.folderBadgeBg
@@ -1858,16 +2021,53 @@ class LibraryView(
             }
         }
 
-        class EntryViewHolder(
+        sealed class EntryViewHolder(
+            itemView: View,
+            val iconBadge: ImageView
+        ) : RecyclerView.ViewHolder(itemView)
+
+        class AlbumGridViewHolder(
+            itemView: View,
+            val cardBg: GradientDrawable,
+            val hairlinePx: Int,
+            iconBadge: ImageView,
+            val title: TextView,
+            val meta: TextView
+        ) : EntryViewHolder(itemView, iconBadge) {
+            private val countBuf = CharArray(12)
+
+            fun bindAlbumMeta(artist: String, count: Int) {
+                var idx = 0
+                val v = count.coerceAtLeast(0)
+                if (v == 0) {
+                    countBuf[idx++] = '0'
+                } else {
+                    var div = 1
+                    while (v / div >= 10) div *= 10
+                    while (div > 0 && idx < countBuf.size) {
+                        countBuf[idx++] = ('0'.code + (v / div) % 10).toChar()
+                        div /= 10
+                    }
+                }
+                if (artist.isNotEmpty()) {
+                    meta.text = artist
+                } else {
+                    meta.setText(countBuf, 0, idx)
+                }
+            }
+        }
+
+        class RowViewHolder(
             itemView: View,
             val rowCardBg: GradientDrawable,
             val hairlinePx: Int,
-            val iconBadge: ImageView,
+            iconBadge: ImageView,
             val primary: TextView,
             val secondary: TextView,
+            val codecBadge: TextView,
             val trailing: TextView,
             val folderBadgeBg: GradientDrawable
-        ) : RecyclerView.ViewHolder(itemView) {
+        ) : EntryViewHolder(itemView, iconBadge) {
             private val trailBuf = CharArray(16)
 
             fun bindDuration(durationMs: Long) {
@@ -1916,8 +2116,40 @@ class LibraryView(
             }
         }
 
-        private companion object {
-            val TYPEFACE_MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        private class SquareCoverImageView(context: Context) : ImageView(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val w = MeasureSpec.getSize(widthMeasureSpec)
+                setMeasuredDimension(w, w)
+            }
+        }
+
+        companion object {
+            const val VIEW_TYPE_ROW = 0
+            const val VIEW_TYPE_ALBUM_GRID = 1
+            private val TYPEFACE_MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            private val TYPEFACE_BOLD: Typeface = Typeface.create("sans-serif", Typeface.BOLD)
+
+            private fun resolveCodecBadgeLabel(path: String): String {
+                val dot = path.lastIndexOf('.')
+                if (dot < 0 || dot >= path.length - 1) return ""
+                return when {
+                    path.regionMatches(dot + 1, "flac", 0, 4, ignoreCase = true) && path.length - dot - 1 == 4 -> "FLAC"
+                    path.regionMatches(dot + 1, "alac", 0, 4, ignoreCase = true) && path.length - dot - 1 == 4 -> "ALAC"
+                    path.regionMatches(dot + 1, "wav", 0, 3, ignoreCase = true) && path.length - dot - 1 == 3 -> "WAV"
+                    path.regionMatches(dot + 1, "opus", 0, 4, ignoreCase = true) && path.length - dot - 1 == 4 -> "OPUS"
+                    path.regionMatches(dot + 1, "dsf", 0, 3, ignoreCase = true) && path.length - dot - 1 == 3 -> "DSD"
+                    else -> ""
+                }
+            }
+
+            private fun blendCardAccent(baseColor: Int, accentColor: Int, ratio: Float): Int {
+                val t = ratio.coerceIn(0f, 1f)
+                val inv = 1f - t
+                val r = (((baseColor ushr 16) and 0xFF) * inv + ((accentColor ushr 16) and 0xFF) * t).toInt().coerceIn(0, 255)
+                val g = (((baseColor ushr 8) and 0xFF) * inv + ((accentColor ushr 8) and 0xFF) * t).toInt().coerceIn(0, 255)
+                val b = ((baseColor and 0xFF) * inv + (accentColor and 0xFF) * t).toInt().coerceIn(0, 255)
+                return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
         }
     }
 

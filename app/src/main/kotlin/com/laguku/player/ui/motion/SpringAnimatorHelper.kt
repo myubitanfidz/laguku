@@ -117,6 +117,9 @@ object SpringAnimatorHelper {
     }
 
     object SwipeDismissMath {
+        const val FLICK_VELOCITY_PX_PER_MS = 0.11f
+        const val DECELERATION_RATE = 0.998f
+
         fun shouldDismiss(
             dragDyPx: Float,
             velocityYPxPerSec: Float,
@@ -124,6 +127,29 @@ object SpringAnimatorHelper {
         ): Boolean {
             if (thresholdPx <= 0f) return false
             return dragDyPx >= thresholdPx || (dragDyPx > thresholdPx * 0.35f && velocityYPxPerSec >= 900f)
+        }
+
+        fun projectMomentumY(
+            velocityYPxPerSec: Float,
+            decelerationRate: Float = DECELERATION_RATE
+        ): Float {
+            val d = decelerationRate.coerceIn(0.90f, 0.9995f)
+            return ((velocityYPxPerSec / 1000f) * d) / (1f - d)
+        }
+
+        fun shouldDismissWithMomentum(
+            dragDyPx: Float,
+            velocityYPxPerSec: Float,
+            thresholdPx: Float
+        ): Boolean {
+            if (thresholdPx <= 0f) return false
+            if (dragDyPx >= thresholdPx) return true
+            val vPxPerMs = velocityYPxPerSec / 1000f
+            if (dragDyPx > thresholdPx * 0.20f && vPxPerMs > FLICK_VELOCITY_PX_PER_MS) {
+                val projected = dragDyPx + projectMomentumY(velocityYPxPerSec)
+                return projected >= thresholdPx
+            }
+            return false
         }
     }
 
@@ -602,6 +628,8 @@ object SpringAnimatorHelper {
     ) {
         val density = dragTarget.resources.displayMetrics.density
         val thresholdPx = thresholdDp * density
+        val maxUpOvershootPx = 28f * density
+        var activePointerId = MotionEvent.INVALID_POINTER_ID
         var downRawY = 0f
         var lastRawY = 0f
         var lastTimeMs = 0L
@@ -610,6 +638,7 @@ object SpringAnimatorHelper {
             val nowMs = android.os.SystemClock.elapsedRealtime()
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    activePointerId = event.getPointerId(0)
                     cancelSpring(sheetCard, CHANNEL_SWIPE_DISMISS)
                     downRawY = event.rawY
                     lastRawY = event.rawY
@@ -617,19 +646,32 @@ object SpringAnimatorHelper {
                     velocityY = 0f
                     true
                 }
+                MotionEvent.ACTION_POINTER_DOWN -> activePointerId != MotionEvent.INVALID_POINTER_ID
                 MotionEvent.ACTION_MOVE -> {
-                    val dy = (event.rawY - downRawY).coerceAtLeast(0f)
+                    if (activePointerId == MotionEvent.INVALID_POINTER_ID) return@setOnTouchListener false
+                    val pIdx = event.findPointerIndex(activePointerId)
+                    if (pIdx < 0) return@setOnTouchListener true
+                    val rawY = event.getY(pIdx) + (event.rawY - event.y)
+                    val rawDy = rawY - downRawY
+                    val dy = if (rawDy >= 0f) {
+                        rawDy
+                    } else {
+                        (rawDy * maxUpOvershootPx * 0.55f) / (maxUpOvershootPx + 0.55f * abs(rawDy))
+                    }
                     val dtSec = ((nowMs - lastTimeMs).coerceAtLeast(1L)) / 1000f
-                    velocityY = (event.rawY - lastRawY) / dtSec
-                    lastRawY = event.rawY
+                    val instV = (rawY - lastRawY) / dtSec
+                    velocityY = velocityY * 0.35f + instV * 0.65f
+                    lastRawY = rawY
                     lastTimeMs = nowMs
                     sheetCard.translationY = dy
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (activePointerId == MotionEvent.INVALID_POINTER_ID) return@setOnTouchListener false
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
                     val dy = sheetCard.translationY
                     val isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
-                    if (!isCancel && SwipeDismissMath.shouldDismiss(dy, velocityY, thresholdPx)) {
+                    if (!isCancel && SwipeDismissMath.shouldDismissWithMomentum(dy, velocityY, thresholdPx)) {
                         sheetCard.translationY = 0f
                         onDismiss()
                     } else {
@@ -642,6 +684,7 @@ object SpringAnimatorHelper {
                             dampingRatio = profile.dampingRatio,
                             valueThreshold = 0.5f,
                             channel = CHANNEL_SWIPE_DISMISS,
+                            initialVelocity = if (isCancel) 0f else velocityY * 0.4f,
                             onUpdate = { ty -> sheetCard.translationY = ty }
                         )
                     }

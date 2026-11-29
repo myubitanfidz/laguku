@@ -20,9 +20,12 @@ import com.laguku.player.service.ClickGesture
 import com.laguku.player.service.MediaAction
 import com.laguku.player.service.MorningAlarmConfig
 import com.laguku.player.ui.glass.CoverPaletteExtractor
+import com.laguku.player.ui.glass.ElasticPullCapsuleView
 import com.laguku.player.ui.glass.LiquidGlassDrawable
 import com.laguku.player.ui.motion.LiquidGlassPressAnimator
 import com.laguku.player.ui.motion.SpringAnimatorHelper
+import java.util.Calendar
+import kotlin.math.roundToInt
 
 /**
  * Progressive-disclosure bottom sheet grouping all collection & automation utilities:
@@ -48,6 +51,8 @@ class LibraryUtilitiesSheetView(
         fun onUnhideBlacklistedFolder(folderPath: String)
         fun onPinWidgetToHomeScreen(): Boolean
         fun onGlassTransparencyChanged(level: Float)
+        fun onReduceBrightEffectsChanged(enabled: Boolean)
+        fun onSleepTimerMinutesChanged(minutes: Int)
     }
 
     var callbacks: Callbacks? = null
@@ -92,7 +97,9 @@ class LibraryUtilitiesSheetView(
         alarmConfig: MorningAlarmConfig,
         twsMappings: Map<ClickGesture, MediaAction>,
         blacklistedFolders: Set<String>,
-        glassTransparencyLevel: Float = 0.50f
+        glassTransparencyLevel: Float = 0.50f,
+        reduceBrightEffects: Boolean = false,
+        sleepTimerMinutes: Int = 0
     ) {
         bodyContainer.removeAllViews()
 
@@ -159,6 +166,41 @@ class LibraryUtilitiesSheetView(
         transparencyRow.addView(transparencySeek, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(8) })
         transparencyRow.addView(pctLabel, LinearLayout.LayoutParams(dp(44), dp(48)))
         bodyContainer.addView(transparencyRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(4)
+        })
+        addToggleRow("Redupkan Kilau Tepi (Reduce Bright Effects)", reduceBrightEffects) { checked ->
+            callbacks?.onReduceBrightEffectsChanged(checked)
+        }
+
+        // Elastic Pull-to-Stretch Sleep Timer Capsule (0 .. 90 min)
+        addSectionTitle("Timer Tidur (Tarik Elastis)")
+        val cal = Calendar.getInstance()
+        val nowH = cal.get(Calendar.HOUR_OF_DAY)
+        val nowM = cal.get(Calendar.MINUTE)
+        var currentSleepMins = sleepTimerMinutes.coerceIn(0, 90)
+        val sleepCapsule = ElasticPullCapsuleView(context).apply {
+            setAccentColor(palette.accentGlow)
+            configure(
+                minValue = 0f,
+                maxValue = 90f,
+                step = 5f,
+                initialValue = currentSleepMins.toFloat(),
+                pixelsPerStepDp = 7.5f,
+                valueFormatter = { v -> if (v.roundToInt() <= 0) "Off" else "${v.roundToInt()} min" },
+                previewFormatter = { v ->
+                    ElasticPullCapsuleView.ElasticPullMath.formatSleepTimerPreview(v.roundToInt(), nowH, nowM)
+                }
+            )
+            onValueCommitted = { mins ->
+                currentSleepMins = mins.roundToInt().coerceIn(0, 90)
+                callbacks?.onSleepTimerMinutesChanged(currentSleepMins)
+            }
+            onTap = {
+                val next = if (currentSleepMins > 0) 0 else 30
+                setValue(next.toFloat(), notify = true)
+            }
+        }
+        bodyContainer.addView(sleepCapsule, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(8)
         })
 
