@@ -4,11 +4,8 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.Rect
+import android.graphics.Path
 import android.graphics.RectF
-import android.os.Handler
-import android.os.Looper
-import android.os.SystemClock
 import android.util.AttributeSet
 import android.util.LruCache
 import android.util.TypedValue
@@ -18,18 +15,16 @@ import android.view.View
 import com.laguku.player.model.ChapterMarker
 import com.laguku.player.model.CoverPalette
 import com.laguku.player.ui.glass.CoverPaletteExtractor
-import com.laguku.player.ui.glass.LiquidGlassDrawable
 import com.laguku.player.ui.motion.SpringAnimatorHelper
 import java.io.File
 import java.io.RandomAccessFile
 import kotlin.math.abs
-import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 /**
- * Pill-shaped audio waveform seekbar with 1:1 finger scrubbing, cached per-track energy
- * profile (with instant deterministic fallback), chapter dots, AB-loop brackets,
+ * Minimalist Apple Music full-capsule seek slider with elastic press thickening (~5dp -> ~11dp),
+ * edge rubber-band stretch resistance, AB-loop range highlight, chapter micro-markers,
  * and zero allocations inside [onDraw] / [onTouchEvent].
  */
 class WaveformPillSeekBarView @JvmOverloads constructor(
@@ -37,6 +32,38 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
     attrs: AttributeSet? = null,
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
+
+    /**
+     * Pure JVM-testable geometry and rubber-band math for the full-capsule Apple Music slider.
+     */
+    object CapsuleSliderMath {
+        const val IDLE_RAIL_HEIGHT_DP = 5f
+        const val ACTIVE_RAIL_HEIGHT_DP = 11f
+        const val MAX_RUBBER_BAND_DP = 8f
+        const val IDLE_TRACK_COLOR = 0x38FFFFFF
+        const val IDLE_FILL_COLOR = 0xE6FFFFFF.toInt()
+        const val ACTIVE_FILL_COLOR = 0xFFFFFFFF.toInt()
+
+        fun computeRailHeightPx(dragProgress: Float, density: Float): Float {
+            val d = density.coerceAtLeast(1f)
+            val p = dragProgress.coerceIn(0f, 1.35f)
+            return (IDLE_RAIL_HEIGHT_DP + (ACTIVE_RAIL_HEIGHT_DP - IDLE_RAIL_HEIGHT_DP) * p) * d
+        }
+
+        fun computeRubberBandOvershootPx(rawOvershootPx: Float, maxStretchPx: Float): Float {
+            if (rawOvershootPx == 0f || maxStretchPx <= 0f) return 0f
+            val sign = if (rawOvershootPx < 0f) -1f else 1f
+            val mag = abs(rawOvershootPx)
+            val resisted = maxStretchPx * (1f - 1f / (1f + mag / (maxStretchPx * 2f)))
+            return sign * resisted.coerceIn(0f, maxStretchPx)
+        }
+
+        fun computeFillColor(dragProgress: Float): Int {
+            val p = dragProgress.coerceIn(0f, 1f)
+            val alpha = (0xE6 + ((0xFF - 0xE6) * p).toInt()).coerceIn(0xE6, 0xFF)
+            return (alpha shl 24) or 0x00FFFFFF
+        }
+    }
 
     object ElasticThumbMath {
         const val ACTIVE_LIFT_SCALE = 1.08f
@@ -95,10 +122,10 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
         resources.displayMetrics
     )
 
-    private val waveformZoneHeightPx = 30f * density
+    private val sliderZoneHeightPx = 22f * density
     private val horizontalPadPx = 4f * density
     private val labelTopGapPx = 6f * density
-    private val playheadWidthPx = (3.2f * density).coerceAtLeast(2f)
+    private val maxRubberBandPx = CapsuleSliderMath.MAX_RUBBER_BAND_DP * density
 
     private var accentColor: Int = CoverPaletteExtractor.defaultPalette().accentGlow
 
@@ -115,26 +142,25 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
     private var onSeekListener: ((Long) -> Unit)? = null
     private var onScrubPreviewListener: ((Long, Boolean) -> Unit)? = null
 
-    private val unplayedBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0x44FFFFFF
+        color = CapsuleSliderMath.IDLE_TRACK_COLOR
     }
-    private val playedBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = accentColor
+        color = CapsuleSliderMath.IDLE_FILL_COLOR
     }
-    private val playheadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val abRangePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0xFFFFFFFF.toInt()
+        color = (accentColor and 0x00FFFFFF) or 0x66000000
     }
-    private val abBracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 2f * density
-        color = accentColor
-    }
-    private val chapterDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val abTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0xCCFFFFFF.toInt()
+        color = accentColor or 0xFF000000.toInt()
+    }
+    private val chapterTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0x99FFFFFF.toInt()
     }
     private val elapsedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xCCFFFFFF.toInt()
@@ -149,23 +175,16 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
         textAlign = Paint.Align.RIGHT
     }
 
-    private val barRect = RectF()
-    private val playheadRect = RectF()
-    private val thumbBounds = Rect()
-    private val thumbGlass = LiquidGlassDrawable(context, cornerRadiusDp = 12f, rimWidthDp = 1.0f).apply {
-        setGlassVariant(LiquidGlassDrawable.GlassVariant.CLEAR)
-        setTintProfile(baseFraction = 0.24f, accentFraction = 0.36f, preferAccentGlow = true)
-    }
-    private val thumbBaseWidthPx = 28f * density
-    private val thumbBaseHeightPx = 22f * density
-    private var thumbScale: Float = 1f
-    private var thumbStretchX: Float = 1f
-    private var thumbSquashY: Float = 1f
-    private var smoothedVx: Float = 0f
-    private var lastTouchX: Float = 0f
-    private var lastTouchTimeMs: Long = 0L
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val idleDecayRunnable = Runnable { reboundThumbStretchOnly() }
+    private val trackRect = RectF()
+    private val fillRect = RectF()
+    private val abRect = RectF()
+    private val tickRect = RectF()
+    private val capsuleClipPath = Path()
+
+    private var dragVisualProgress: Float = 0f
+    private var rubberBandOvershootPx: Float = 0f
+    private var releaseStartDragProgress: Float = 0f
+    private var releaseStartOvershootPx: Float = 0f
 
     private val elapsedChars = CharArray(12)
     private var elapsedLen = 0
@@ -182,10 +201,8 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
 
     fun setPalette(palette: CoverPalette) {
         accentColor = palette.accentGlow
-        playedBarPaint.color = accentColor
-        abBracketPaint.color = accentColor
-        thumbGlass.setPalette(palette)
-        thumbGlass.setPureLiquidColor(palette.vividPrimary)
+        abRangePaint.color = (accentColor and 0x00FFFFFF) or 0x66000000
+        abTickPaint.color = accentColor or 0xFF000000.toInt()
         invalidate()
     }
 
@@ -249,7 +266,7 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
         val textMetrics = elapsedPaint.fontMetrics
         val textHeight = textMetrics.descent - textMetrics.ascent
         val desiredHeight = (paddingTop + paddingBottom +
-            waveformZoneHeightPx + labelTopGapPx + textHeight + 2f * density).toInt()
+            sliderZoneHeightPx + labelTopGapPx + textHeight + 2f * density).toInt()
         setMeasuredDimension(
             resolveSize(desiredWidth, widthMeasureSpec),
             resolveSize(desiredHeight, heightMeasureSpec)
@@ -258,12 +275,12 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val left = paddingLeft + horizontalPadPx
-        val right = (width - paddingRight - horizontalPadPx).coerceAtLeast(left + 1f)
-        val trackWidth = right - left
+        val baseLeft = paddingLeft + horizontalPadPx
+        val baseRight = (width - paddingRight - horizontalPadPx).coerceAtLeast(baseLeft + 1f)
+        val baseWidth = baseRight - baseLeft
 
         val zoneTop = paddingTop.toFloat()
-        val zoneBottom = zoneTop + waveformZoneHeightPx
+        val zoneBottom = zoneTop + sliderZoneHeightPx
         val centerY = (zoneTop + zoneBottom) * 0.5f
 
         val shownPos = if (isScrubbing) scrubPositionMs else positionMs
@@ -272,100 +289,90 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
         } else {
             0f
         }
-        val playheadX = (left + trackWidth * fraction).coerceIn(left, right)
 
-        // Pill waveform bars
-        if (trackWidth > 16f) {
-            val step = trackWidth / WAVEFORM_BAR_COUNT
-            val barW = (step * 0.56f).coerceIn(2f * density, 5.5f * density)
-            val radius = barW * 0.5f
-            val maxBarH = if (isScrubbing) waveformZoneHeightPx * 0.94f else waveformZoneHeightPx * 0.84f
-            for (i in 0 until WAVEFORM_BAR_COUNT) {
-                val bx = left + i * step + (step - barW) * 0.5f
-                val barCenterX = bx + barW * 0.5f
-                val bh = (maxBarH * waveformBars[i]).coerceAtLeast(barW)
-                val byTop = centerY - bh * 0.5f
-                barRect.set(bx, byTop, bx + barW, byTop + bh)
-                val paint = if (barCenterX <= playheadX) playedBarPaint else unplayedBarPaint
-                canvas.drawRoundRect(barRect, radius, radius, paint)
-            }
-        }
+        // Subtle horizontal rubber-band shift at start/end boundaries while dragging
+        val overshoot = rubberBandOvershootPx
+        val drawLeft = if (overshoot < 0f) baseLeft + overshoot else baseLeft + overshoot * 0.28f
+        val drawRight = if (overshoot > 0f) baseRight + overshoot else baseRight + overshoot * 0.28f
+        val drawWidth = (drawRight - drawLeft).coerceAtLeast(1f)
 
-        // Chapter dots
-        if (durationMs > 0L && chapters.isNotEmpty()) {
-            val dotR = 1.8f * density
-            for (i in chapters.indices) {
-                val cf = (chapters[i].startMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                val cx = left + trackWidth * cf
-                canvas.drawCircle(cx, zoneBottom - dotR, dotR, chapterDotPaint)
-            }
-        }
+        val railH = CapsuleSliderMath.computeRailHeightPx(dragVisualProgress, density)
+        val railRadius = railH * 0.5f
+        val railTop = centerY - railRadius
+        val railBottom = centerY + railRadius
 
-        // AB-Loop bracket
+        trackRect.set(drawLeft, railTop, drawRight, railBottom)
+        canvas.drawRoundRect(trackRect, railRadius, railRadius, trackPaint)
+
+        capsuleClipPath.rewind()
+        capsuleClipPath.addRoundRect(trackRect, railRadius, railRadius, Path.Direction.CW)
+        val clipSave = canvas.save()
+        canvas.clipPath(capsuleClipPath)
+
+        // A-B Loop range highlight along the capsule rail
         val aMs = abStartMs
         if (durationMs > 0L && aMs != null) {
-            val ax = left + trackWidth * (aMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+            val ax = drawLeft + drawWidth * (aMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
             val bMs = abEndMs
+            val tickW = 2f * density
             if (bMs != null && bMs > aMs) {
-                val bx = left + trackWidth * (bMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                canvas.drawLine(ax, zoneTop + 1f, bx, zoneTop + 1f, abBracketPaint)
-                canvas.drawLine(ax, zoneTop + 1f, ax, zoneBottom - 1f, abBracketPaint)
-                canvas.drawLine(bx, zoneTop + 1f, bx, zoneBottom - 1f, abBracketPaint)
+                val bx = drawLeft + drawWidth * (bMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                abRect.set(ax, railTop, bx, railBottom)
+                canvas.drawRect(abRect, abRangePaint)
+                tickRect.set(ax - tickW * 0.5f, railTop, ax + tickW * 0.5f, railBottom)
+                canvas.drawRect(tickRect, abTickPaint)
+                tickRect.set(bx - tickW * 0.5f, railTop, bx + tickW * 0.5f, railBottom)
+                canvas.drawRect(tickRect, abTickPaint)
             } else {
-                canvas.drawLine(ax, zoneTop + 1f, ax, zoneBottom - 1f, abBracketPaint)
+                tickRect.set(ax - tickW * 0.5f, railTop, ax + tickW * 0.5f, railBottom)
+                canvas.drawRect(tickRect, abTickPaint)
             }
         }
 
-        // Playhead vertical pill + elastic refractive glass thumb lens while scrubbing
-        if (isScrubbing || durationMs > 0L) {
-            val halfW = (if (isScrubbing) playheadWidthPx * 1.2f else playheadWidthPx) * 0.5f
-            val cx = playheadX.coerceIn(left + halfW, right - halfW)
-            val phH = if (isScrubbing) waveformZoneHeightPx else waveformZoneHeightPx * 0.88f
-            playheadRect.set(cx - halfW, centerY - phH * 0.5f, cx + halfW, centerY + phH * 0.5f)
-            canvas.drawRoundRect(playheadRect, halfW, halfW, playheadPaint)
-
-            if (isScrubbing || thumbScale > 1.005f || abs(thumbStretchX - 1f) > 0.005f) {
-                val lensHalfW = thumbBaseWidthPx * thumbScale * thumbStretchX * 0.5f
-                val lensHalfH = thumbBaseHeightPx * thumbScale * thumbSquashY * 0.5f
-                val lensCx = playheadX.coerceIn(left + lensHalfW * 0.5f, right - lensHalfW * 0.5f)
-                thumbBounds.set(
-                    (lensCx - lensHalfW).roundToInt(),
-                    (centerY - lensHalfH).roundToInt(),
-                    (lensCx + lensHalfW).roundToInt(),
-                    (centerY + lensHalfH).roundToInt()
-                )
-                thumbGlass.bounds = thumbBounds
-                thumbGlass.draw(canvas)
+        // Apple Music capsule progress fill (zero thumb knob)
+        if (fraction > 0f || durationMs > 0L) {
+            val fillEnd = (drawLeft + drawWidth * fraction).coerceIn(drawLeft, drawRight)
+            if (fillEnd > drawLeft + 0.5f) {
+                fillPaint.color = CapsuleSliderMath.computeFillColor(dragVisualProgress)
+                fillRect.set(drawLeft, railTop, fillEnd, railBottom)
+                canvas.drawRoundRect(fillRect, railRadius, railRadius, fillPaint)
             }
         }
+
+        // Chapter micro-markers along the capsule rail
+        if (durationMs > 0L && chapters.isNotEmpty() && baseWidth > 16f) {
+            val dotR = (railH * 0.22f).coerceIn(1.3f * density, 2.2f * density)
+            for (i in chapters.indices) {
+                val cf = (chapters[i].startMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                val cx = drawLeft + drawWidth * cf
+                canvas.drawCircle(cx, centerY, dotR, chapterTickPaint)
+            }
+        }
+
+        canvas.restoreToCount(clipSave)
 
         val baselineY = zoneBottom + labelTopGapPx - elapsedPaint.fontMetrics.ascent
         if (elapsedLen > 0) {
-            canvas.drawText(elapsedChars, 0, elapsedLen, left, baselineY, elapsedPaint)
+            canvas.drawText(elapsedChars, 0, elapsedLen, baseLeft, baselineY, elapsedPaint)
         }
         if (remainingLen > 0) {
-            canvas.drawText(remainingChars, 0, remainingLen, right, baselineY, remainingPaint)
+            canvas.drawText(remainingChars, 0, remainingLen, baseRight, baselineY, remainingPaint)
         }
     }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!isEnabled || durationMs <= 0L) return super.onTouchEvent(event)
-        val nowMs = SystemClock.elapsedRealtime()
         val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
-                mainHandler.removeCallbacks(idleDecayRunnable)
+                SpringAnimatorHelper.cancelSpring(this, CHANNEL_SLIDER_EXPAND)
                 isScrubbing = true
-                lastTouchX = event.x
-                lastTouchTimeMs = nowMs
-                smoothedVx = 0f
                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                thumbGlass.setPressState(1f, event.x, event.y)
-                animateThumbScale(if (reduced) 1f else ElasticThumbMath.ACTIVE_LIFT_SCALE, bouncy = false, reduced = reduced)
-                scrubPositionMs = xToPositionMs(event.x)
+                animateSliderDrag(targetDrag = if (reduced) 1f else 1f, bouncy = false, reduced = reduced)
+                updateScrubAndRubberBand(event.x, reduced)
                 updateTimeBuffers(force = true)
                 onScrubPreviewListener?.invoke(scrubPositionMs, true)
                 invalidate()
@@ -373,24 +380,7 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_MOVE -> {
                 if (isScrubbing) {
-                    val dtSec = ((nowMs - lastTouchTimeMs).coerceAtLeast(1L)) / 1000f
-                    val vx = (event.x - lastTouchX) / dtSec
-                    lastTouchX = event.x
-                    lastTouchTimeMs = nowMs
-                    smoothedVx = smoothedVx * 0.45f + vx * 0.55f
-
-                    SpringAnimatorHelper.cancelSpring(this, CHANNEL_THUMB_STRETCH_X)
-                    SpringAnimatorHelper.cancelSpring(this, CHANNEL_THUMB_SQUASH_Y)
-                    thumbStretchX = ElasticThumbMath.computeStretchX(smoothedVx, reduced)
-                    thumbSquashY = ElasticThumbMath.computeSquashY(thumbStretchX)
-                    thumbGlass.setPressTouchPosition(event.x, event.y)
-
-                    mainHandler.removeCallbacks(idleDecayRunnable)
-                    if (!reduced) {
-                        mainHandler.postDelayed(idleDecayRunnable, 75L)
-                    }
-
-                    scrubPositionMs = xToPositionMs(event.x)
+                    updateScrubAndRubberBand(event.x, reduced)
                     updateTimeBuffers(force = false)
                     onScrubPreviewListener?.invoke(scrubPositionMs, true)
                     invalidate()
@@ -399,14 +389,11 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_UP -> {
                 if (isScrubbing) {
-                    mainHandler.removeCallbacks(idleDecayRunnable)
-                    smoothedVx = 0f
                     scrubPositionMs = xToPositionMs(event.x)
                     positionMs = scrubPositionMs
                     isScrubbing = false
                     parent?.requestDisallowInterceptTouchEvent(false)
-                    thumbGlass.setPressState(0f, event.x, event.y)
-                    reboundThumbOnRelease(reduced)
+                    reboundSliderOnRelease(reduced)
                     updateTimeBuffers(force = true)
                     onScrubPreviewListener?.invoke(scrubPositionMs, false)
                     onSeekListener?.invoke(scrubPositionMs)
@@ -417,12 +404,9 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_CANCEL -> {
                 if (isScrubbing) {
-                    mainHandler.removeCallbacks(idleDecayRunnable)
-                    smoothedVx = 0f
                     isScrubbing = false
                     parent?.requestDisallowInterceptTouchEvent(false)
-                    thumbGlass.setPressState(0f, event.x, event.y)
-                    reboundThumbOnRelease(reduced)
+                    reboundSliderOnRelease(reduced)
                     updateTimeBuffers(force = true)
                     onScrubPreviewListener?.invoke(positionMs, false)
                     invalidate()
@@ -434,15 +418,9 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
     }
 
     fun cancelActiveAnimations() {
-        mainHandler.removeCallbacks(idleDecayRunnable)
-        SpringAnimatorHelper.cancelSpring(this, CHANNEL_THUMB_SCALE)
-        SpringAnimatorHelper.cancelSpring(this, CHANNEL_THUMB_STRETCH_X)
-        SpringAnimatorHelper.cancelSpring(this, CHANNEL_THUMB_SQUASH_Y)
-        thumbScale = 1f
-        thumbStretchX = 1f
-        thumbSquashY = 1f
-        smoothedVx = 0f
-        thumbGlass.setPressState(0f)
+        SpringAnimatorHelper.cancelSpring(this, CHANNEL_SLIDER_EXPAND)
+        dragVisualProgress = 0f
+        rubberBandOvershootPx = 0f
         invalidate()
     }
 
@@ -451,7 +429,22 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
         super.onDetachedFromWindow()
     }
 
-    private fun animateThumbScale(target: Float, bouncy: Boolean, reduced: Boolean) {
+    private fun updateScrubAndRubberBand(rawX: Float, reduced: Boolean) {
+        val left = paddingLeft + horizontalPadPx
+        val right = (width - paddingRight - horizontalPadPx).coerceAtLeast(left + 1f)
+        scrubPositionMs = xToPositionMs(rawX)
+        if (reduced) {
+            rubberBandOvershootPx = 0f
+            return
+        }
+        rubberBandOvershootPx = when {
+            rawX < left -> CapsuleSliderMath.computeRubberBandOvershootPx(rawX - left, maxRubberBandPx)
+            rawX > right -> CapsuleSliderMath.computeRubberBandOvershootPx(rawX - right, maxRubberBandPx)
+            else -> 0f
+        }
+    }
+
+    private fun animateSliderDrag(targetDrag: Float, bouncy: Boolean, reduced: Boolean) {
         val profile = when {
             reduced -> SpringAnimatorHelper.SPRING_REDUCED_MOTION
             bouncy -> SpringAnimatorHelper.SPRING_BOUNCY
@@ -459,51 +452,42 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
         }
         SpringAnimatorHelper.animateSpring(
             key = this,
-            start = thumbScale,
-            target = target,
+            start = dragVisualProgress,
+            target = targetDrag,
             stiffness = profile.stiffness,
             dampingRatio = profile.dampingRatio,
-            channel = CHANNEL_THUMB_SCALE,
-            onUpdate = { s ->
-                thumbScale = s
+            channel = CHANNEL_SLIDER_EXPAND,
+            onUpdate = { p ->
+                dragVisualProgress = p
                 invalidate()
             }
         )
     }
 
-    private fun reboundThumbStretchOnly() {
-        val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
-        val profile = if (reduced) SpringAnimatorHelper.SPRING_REDUCED_MOTION else SpringAnimatorHelper.SPRING_BOUNCY
-        smoothedVx = 0f
+    private fun reboundSliderOnRelease(reduced: Boolean) {
+        SpringAnimatorHelper.cancelSpring(this, CHANNEL_SLIDER_EXPAND)
+        if (reduced) {
+            dragVisualProgress = 0f
+            rubberBandOvershootPx = 0f
+            invalidate()
+            return
+        }
+        releaseStartDragProgress = dragVisualProgress.coerceAtLeast(0.01f)
+        releaseStartOvershootPx = rubberBandOvershootPx
+        val profile = SpringAnimatorHelper.SPRING_BOUNCY
         SpringAnimatorHelper.animateSpring(
             key = this,
-            start = thumbStretchX,
-            target = 1f,
+            start = 1f,
+            target = 0f,
             stiffness = profile.stiffness,
             dampingRatio = profile.dampingRatio,
-            channel = CHANNEL_THUMB_STRETCH_X,
-            onUpdate = { sx ->
-                thumbStretchX = sx
+            channel = CHANNEL_SLIDER_EXPAND,
+            onUpdate = { factor ->
+                dragVisualProgress = (releaseStartDragProgress * factor).coerceAtLeast(0f)
+                rubberBandOvershootPx = releaseStartOvershootPx * factor
                 invalidate()
             }
         )
-        SpringAnimatorHelper.animateSpring(
-            key = this,
-            start = thumbSquashY,
-            target = 1f,
-            stiffness = profile.stiffness,
-            dampingRatio = profile.dampingRatio,
-            channel = CHANNEL_THUMB_SQUASH_Y,
-            onUpdate = { sy ->
-                thumbSquashY = sy
-                invalidate()
-            }
-        )
-    }
-
-    private fun reboundThumbOnRelease(reduced: Boolean) {
-        animateThumbScale(1f, bouncy = !reduced, reduced = reduced)
-        reboundThumbStretchOnly()
     }
 
     override fun performClick(): Boolean = super.performClick()
@@ -574,9 +558,7 @@ class WaveformPillSeekBarView @JvmOverloads constructor(
 
     companion object {
         const val WAVEFORM_BAR_COUNT = 48
-        private const val CHANNEL_THUMB_SCALE = 51
-        private const val CHANNEL_THUMB_STRETCH_X = 52
-        private const val CHANNEL_THUMB_SQUASH_Y = 53
+        private const val CHANNEL_SLIDER_EXPAND = 51
         private val waveformCache = LruCache<String, FloatArray>(64)
 
         /**

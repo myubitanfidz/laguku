@@ -135,7 +135,7 @@ class ElasticPullCapsuleTest {
         assertTrue(mainSrc.contains("private var tapToSyncSheet: TapToSyncSheetView? = null"))
 
         val gradleSrc = File("build.gradle.kts").readText()
-        assertTrue(gradleSrc.contains("versionCode = 3"))
-        assertTrue(gradleSrc.contains("versionName = \"2.0.0\""))
+        assertTrue(gradleSrc.contains("versionCode = 5"))
+        assertTrue(gradleSrc.contains("versionName = \"2.2.0\""))
     }
 }

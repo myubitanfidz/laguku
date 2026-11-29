@@ -7,13 +7,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.RadialGradient
-import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
-import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -30,6 +29,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
@@ -166,6 +166,46 @@ class LibraryView(
         }
     }
 
+    object DockBoundaryMath {
+        const val LIST_TO_DOCK_GAP_DP = 8f
+        const val BOTTOM_FADE_HEIGHT_DP = 44f
+
+        fun computeTargetListBottomInsetPx(
+            navBottomPx: Int,
+            imeBottomPx: Int,
+            density: Float,
+            hasMiniPlayer: Boolean,
+            searchVisible: Boolean,
+            playlistActionsVisible: Boolean,
+            imeSearchActive: Boolean,
+            navRowHeightPx: Int,
+            miniPlayerHeightPx: Int,
+            searchBoxHeightPx: Int,
+            playlistActionsHeightPx: Int
+        ): Int {
+            val d = density.coerceAtLeast(1f)
+            val gap = (LIST_TO_DOCK_GAP_DP * d).toInt()
+            if (imeSearchActive) {
+                val bottomPad = imeBottomPx.coerceAtLeast(0) + (10f * d).toInt()
+                val searchBlock = searchBoxHeightPx.coerceAtLeast((48f * d).toInt()) + (8f * d).toInt()
+                return bottomPad + searchBlock + gap
+            }
+            val dockBottom = navBottomPx.coerceAtLeast(0) + (LibraryLayoutSpec.NAVBAR_BOTTOM_OFFSET_DP * d).toInt()
+            var stackH = navRowHeightPx.coerceAtLeast((60f * d).toInt())
+            if (hasMiniPlayer) {
+                stackH += miniPlayerHeightPx.coerceAtLeast((64f * d).toInt()) +
+                    (LibraryLayoutSpec.MINI_PLAYER_TO_NAV_GAP_DP * d).toInt()
+            }
+            if (playlistActionsVisible) {
+                stackH += playlistActionsHeightPx.coerceAtLeast((48f * d).toInt()) + (8f * d).toInt()
+            }
+            if (searchVisible) {
+                stackH += searchBoxHeightPx.coerceAtLeast((48f * d).toInt()) + (8f * d).toInt()
+            }
+            return dockBottom + stackH + gap
+        }
+    }
+
     private sealed class ListEntry {
         data class TrackEntry(
             val track: Track,
@@ -215,9 +255,9 @@ class LibraryView(
     private val utilitiesBtn = ImageButton(context)
     private val utilitiesGlass = LiquidGlassDrawable(context, 22f, rimWidthDp = LibraryLayoutSpec.GLASS_RIM_WIDTH_DP)
 
-    // Content list (full height, flowing behind bottom overlay)
+    // Content list (bounded smoothly above bottom dock with matte fade)
     private val listContainer = FrameLayout(context)
-    private val recyclerView = RecyclerView(context)
+    private val recyclerView = LibraryMaskRecyclerView(context)
     private val emptyStateView = TextView(context)
     private val permissionCard = LinearLayout(context)
     private val permissionCardBg = GradientDrawable().apply {
@@ -228,8 +268,7 @@ class LibraryView(
 
     private val listAdapter = LibraryAdapter(
         onEntryClick = { entry -> handleEntryClick(entry) },
-        onEntryLongClick = { entry -> handleEntryLongClick(entry) },
-        onThumbDecoded = { scheduleBackdropSample() }
+        onEntryLongClick = { entry -> handleEntryLongClick(entry) }
     )
 
     // Raised Floating Bottom Overlay (Thumb-Zone)
@@ -264,21 +303,13 @@ class LibraryView(
     private val accentTabViews = ArrayList<TabItemView>(5)
     private var isNavBarCompact: Boolean = false
 
-    private val navSampleDim = LiquidGlassDrawable.TabBackdropSamplerMath.clampSampleDimension(
-        LiquidGlassDrawable.TabBackdropSamplerMath.DEFAULT_SAMPLE_DIM_PX
-    )
-    private val navSampleBitmap: Bitmap? = runCatching {
-        Bitmap.createBitmap(navSampleDim, navSampleDim, Bitmap.Config.ARGB_8888)
-    }.getOrNull()
-    private val navSampleCanvas: Canvas? = navSampleBitmap?.let { Canvas(it) }
-    private val navSamplePixels = IntArray(navSampleDim * navSampleDim)
-    private val navSampleDstRect = RectF()
-    private val navSamplePaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val tmpNavLocation = IntArray(2)
-    private val tmpChildLocation = IntArray(2)
-    private var smoothedNavArgb: Int = LiquidGlassDrawable.LayerTokens.DARK_BASE_GROUND
-    private var smoothedNavLum: Float = 0.12f
-    private val sampleBackdropRunnable = Runnable { sampleBottomTabBackdrop() }
+    private var lastNavBottomPx: Int = 0
+    private var lastImeBottomPx: Int = 0
+    private var hasActiveMiniPlayer: Boolean = false
+    private var isSearchVisible: Boolean = false
+    private var isImeSearchMode: Boolean = false
+    private var currentListBoundaryInsetPx: Int = 0
+    private var listBoundaryInitialized: Boolean = false
     private var hostActive: Boolean = true
     private var pendingStaggerEntrance: Boolean = false
     private val staggerHandler = Handler(Looper.getMainLooper())
@@ -295,6 +326,7 @@ class LibraryView(
         buildUi()
         applyPalette(palette)
         selectTab(Tab.SONGS)
+        updateListBottomBoundary(animate = false)
     }
 
     fun getUtilitiesAnchorView(): View = utilitiesBtn
@@ -306,6 +338,7 @@ class LibraryView(
             bottomScrubBar.cancelActiveInteractions()
             SpringAnimatorHelper.cancelSpring(bottomScrubBar, CHANNEL_NAV_COMPACT)
             SpringAnimatorHelper.cancelSpring(miniPlayerPill, CHANNEL_MINI_SWIPE)
+            SpringAnimatorHelper.cancelSpring(recyclerView, CHANNEL_LIST_BOUNDARY)
             miniPlayerPill.translationX = 0f
             cancelVisibleRowsStagger()
         }
@@ -315,29 +348,21 @@ class LibraryView(
         miniSwipePointerId = MotionEvent.INVALID_POINTER_ID
         bottomScrubBar.cancelActiveInteractions()
         SpringAnimatorHelper.cancelSpring(bottomScrubBar, CHANNEL_NAV_COMPACT)
+        SpringAnimatorHelper.cancelSpring(recyclerView, CHANNEL_LIST_BOUNDARY)
         cancelVisibleRowsStagger()
         super.onDetachedFromWindow()
     }
 
-    fun applySystemInsets(topPx: Int, bottomPx: Int) {
+    fun applySystemInsets(topPx: Int, bottomPx: Int, imeBottomPx: Int = 0) {
+        lastNavBottomPx = bottomPx.coerceAtLeast(0)
+        lastImeBottomPx = imeBottomPx.coerceAtLeast(0)
         contentColumn.setPadding(
             dp(16),
             topPx + dp(LibraryLayoutSpec.CONTENT_TOP_PADDING_DP.toInt()),
             dp(16),
             0
         )
-        bottomOverlay.setPadding(
-            dp(16),
-            0,
-            dp(16),
-            bottomPx + (LibraryLayoutSpec.NAVBAR_BOTTOM_OFFSET_DP * density).toInt()
-        )
-        recyclerView.setPadding(
-            0,
-            dp(LibraryLayoutSpec.LIST_TOP_PADDING_DP.toInt()),
-            0,
-            bottomPx + dp(LibraryLayoutSpec.LIST_BOTTOM_CLEARANCE_DP.toInt())
-        )
+        syncImeAndDockLayout(animate = listBoundaryInitialized)
     }
 
     fun setPalette(newPalette: CoverPalette) {
@@ -453,6 +478,7 @@ class LibraryView(
         if (isAmoledMode == enabled) return
         isAmoledMode = enabled
         rebuildMatteShaders(width, height)
+        syncBottomScrubBackdropFromPalette()
         invalidate()
     }
 
@@ -488,14 +514,17 @@ class LibraryView(
     }
 
     fun updateMiniPlayer(track: Track?, isPlaying: Boolean, artwork: Bitmap?) {
+        hasActiveMiniPlayer = track != null
         if (track == null) {
             if (miniPlayerPill.visibility == View.VISIBLE) {
                 SpringAnimatorHelper.springDismiss(miniPlayerPill, toTranslationY = dp(12).toFloat(), toScale = 0.96f)
+                updateListBottomBoundary(animate = true)
             }
             return
         }
-        if (miniPlayerPill.visibility != View.VISIBLE) {
+        if (!isImeSearchMode && miniPlayerPill.visibility != View.VISIBLE) {
             SpringAnimatorHelper.springReveal(miniPlayerPill, fromTranslationY = dp(12).toFloat(), fromScale = 0.96f)
+            updateListBottomBoundary(animate = true)
         }
         miniTitleView.text = SongDisplayFormatter.formatTitle(
             track.title,
@@ -652,8 +681,7 @@ class LibraryView(
             itemAnimator = null
             background = null
             clipToPadding = false
-            isVerticalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(28))
+            isVerticalFadingEdgeEnabled = false
             setPadding(
                 0,
                 dp(LibraryLayoutSpec.LIST_TOP_PADDING_DP.toInt()),
@@ -666,7 +694,6 @@ class LibraryView(
                     if (nextCompact != isNavBarCompact) {
                         setNavBarCompact(nextCompact)
                     }
-                    sampleBottomTabBackdrop()
                 }
             })
         }
@@ -821,6 +848,9 @@ class LibraryView(
             bottomNavRow,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         )
+        bottomOverlay.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updateListBottomBoundary(animate = listBoundaryInitialized)
+        }
     }
 
     private fun openCollectionFavorites() {
@@ -1138,19 +1168,129 @@ class LibraryView(
     }
 
     private fun toggleSearchBar() {
-        val visible = searchBox.visibility == View.VISIBLE
+        val visible = isSearchVisible || searchBox.visibility == View.VISIBLE
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         if (visible) {
+            isSearchVisible = false
             searchBox.setText("")
             searchQuery = ""
+            searchBox.clearFocus()
+            imm?.hideSoftInputFromWindow(searchBox.windowToken, 0)
             SpringAnimatorHelper.springDismiss(searchBox, toTranslationY = dp(8).toFloat(), toScale = 0.97f)
             searchCapsuleGlass.setTintProfile(0.56f, 0.10f, preferAccentGlow = false)
             searchCapsuleBtn.imageTintList = ColorStateList.valueOf(0xFFFFFFFF.toInt())
+            syncImeAndDockLayout(animate = true)
             rebuildDisplayedEntries()
         } else {
+            isSearchVisible = true
             SpringAnimatorHelper.springReveal(searchBox, fromTranslationY = dp(8).toFloat(), fromScale = 0.97f)
             searchCapsuleGlass.setTintProfile(0.35f, 0.45f, preferAccentGlow = true)
             searchCapsuleBtn.imageTintList = ColorStateList.valueOf(palette.accentGlow)
             searchBox.requestFocus()
+            searchBox.post {
+                imm?.showSoftInput(searchBox, InputMethodManager.SHOW_IMPLICIT)
+            }
+            syncImeAndDockLayout(animate = true)
+        }
+    }
+
+    private fun syncImeAndDockLayout(animate: Boolean) {
+        val imeActive = lastImeBottomPx > lastNavBottomPx && isSearchVisible
+        val modeChanged = imeActive != isImeSearchMode
+        isImeSearchMode = imeActive
+
+        if (imeActive) {
+            bottomOverlay.setPadding(
+                dp(16),
+                0,
+                dp(16),
+                lastImeBottomPx + dp(10)
+            )
+            SpringAnimatorHelper.cancelSpring(bottomNavRow)
+            SpringAnimatorHelper.cancelSpring(miniPlayerPill)
+            SpringAnimatorHelper.cancelSpring(playlistActionsRow)
+            bottomNavRow.visibility = View.GONE
+            miniPlayerPill.visibility = View.GONE
+            playlistActionsRow.visibility = View.GONE
+        } else {
+            bottomOverlay.setPadding(
+                dp(16),
+                0,
+                dp(16),
+                lastNavBottomPx + (LibraryLayoutSpec.NAVBAR_BOTTOM_OFFSET_DP * density).toInt()
+            )
+            if (bottomNavRow.visibility != View.VISIBLE) {
+                if (animate && modeChanged) {
+                    SpringAnimatorHelper.springReveal(bottomNavRow, fromTranslationY = dp(10).toFloat(), fromScale = 0.96f)
+                } else {
+                    bottomNavRow.visibility = View.VISIBLE
+                    bottomNavRow.alpha = 1f
+                    bottomNavRow.translationY = 0f
+                    bottomNavRow.scaleX = 1f
+                    bottomNavRow.scaleY = 1f
+                }
+            }
+            if (hasActiveMiniPlayer && miniPlayerPill.visibility != View.VISIBLE) {
+                if (animate && modeChanged) {
+                    SpringAnimatorHelper.springReveal(miniPlayerPill, fromTranslationY = dp(10).toFloat(), fromScale = 0.96f)
+                } else {
+                    miniPlayerPill.visibility = View.VISIBLE
+                    miniPlayerPill.alpha = 1f
+                    miniPlayerPill.translationY = 0f
+                    miniPlayerPill.scaleX = 1f
+                    miniPlayerPill.scaleY = 1f
+                }
+            }
+            val showPlaylistActions = activeTab == Tab.PLAYLISTS && drillDownTracks == null
+            if (showPlaylistActions && playlistActionsRow.visibility != View.VISIBLE) {
+                playlistActionsRow.visibility = View.VISIBLE
+                playlistActionsRow.alpha = 1f
+                playlistActionsRow.translationY = 0f
+            }
+        }
+        updateListBottomBoundary(animate = animate)
+    }
+
+    private fun updateListBottomBoundary(animate: Boolean) {
+        val showPlaylistActions = activeTab == Tab.PLAYLISTS && drillDownTracks == null && !isImeSearchMode
+        val targetInsetPx = DockBoundaryMath.computeTargetListBottomInsetPx(
+            navBottomPx = lastNavBottomPx,
+            imeBottomPx = lastImeBottomPx,
+            density = density,
+            hasMiniPlayer = hasActiveMiniPlayer && !isImeSearchMode,
+            searchVisible = isSearchVisible,
+            playlistActionsVisible = showPlaylistActions,
+            imeSearchActive = isImeSearchMode,
+            navRowHeightPx = bottomNavRow.height,
+            miniPlayerHeightPx = miniPlayerPill.height,
+            searchBoxHeightPx = searchBox.height,
+            playlistActionsHeightPx = playlistActionsRow.height
+        )
+        val topPad = dp(LibraryLayoutSpec.LIST_TOP_PADDING_DP.toInt())
+        val desiredPadBottom = targetInsetPx + dp(16)
+        if (recyclerView.paddingTop != topPad || recyclerView.paddingBottom != desiredPadBottom) {
+            recyclerView.setPadding(0, topPad, 0, desiredPadBottom)
+        }
+        if (targetInsetPx == currentListBoundaryInsetPx && listBoundaryInitialized) return
+        currentListBoundaryInsetPx = targetInsetPx
+        listBoundaryInitialized = true
+        val targetF = targetInsetPx.toFloat()
+        SpringAnimatorHelper.cancelSpring(recyclerView, CHANNEL_LIST_BOUNDARY)
+        if (!animate || !hostActive || SpringAnimatorHelper.isReducedMotionEnabled(context)) {
+            recyclerView.setBottomBoundaryOffsetPx(targetF)
+        } else {
+            val smooth = SpringAnimatorHelper.SPRING_SMOOTH
+            SpringAnimatorHelper.animateSpring(
+                key = recyclerView,
+                start = recyclerView.getBottomBoundaryOffsetPx(),
+                target = targetF,
+                stiffness = smooth.stiffness,
+                dampingRatio = smooth.dampingRatio,
+                valueThreshold = 0.5f,
+                channel = CHANNEL_LIST_BOUNDARY,
+                onUpdate = { offset -> recyclerView.setBottomBoundaryOffsetPx(offset) },
+                onEnd = { recyclerView.setBottomBoundaryOffsetPx(targetF) }
+            )
         }
     }
 
@@ -1233,12 +1373,14 @@ class LibraryView(
             headerSubtitleView.visibility = View.GONE
         }
 
-        if (activeTab == Tab.PLAYLISTS && drillTracks == null) {
+        if (activeTab == Tab.PLAYLISTS && drillTracks == null && !isImeSearchMode) {
             if (playlistActionsRow.visibility != View.VISIBLE) {
                 SpringAnimatorHelper.springReveal(playlistActionsRow, fromTranslationY = dp(8).toFloat(), fromScale = 0.97f)
+                updateListBottomBoundary(animate = true)
             }
         } else if (playlistActionsRow.visibility == View.VISIBLE) {
             SpringAnimatorHelper.springDismiss(playlistActionsRow, toTranslationY = dp(8).toFloat(), toScale = 0.97f)
+            updateListBottomBoundary(animate = true)
         }
 
         val unknownTitle = context.getString(R.string.unknown_title)
@@ -1323,7 +1465,6 @@ class LibraryView(
             }
             emptyStateView.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
         }
-        scheduleBackdropSample()
     }
 
     private fun scheduleVisibleRowsStagger() {
@@ -1379,68 +1520,13 @@ class LibraryView(
         }
     }
 
-    private fun scheduleBackdropSample() {
-        recyclerView.removeCallbacks(sampleBackdropRunnable)
-        recyclerView.post(sampleBackdropRunnable)
-    }
-
-    private fun sampleBottomTabBackdrop() {
-        val sampleBmp = navSampleBitmap ?: return
-        val sampleCanvas = navSampleCanvas ?: return
-        val barH = bottomScrubBar.height
-        if (bottomScrubBar.width <= 0 || barH <= 0 || recyclerView.childCount == 0) return
-
-        bottomScrubBar.getLocationInWindow(tmpNavLocation)
-        val barTopY = tmpNavLocation[1].toFloat()
-        val barBottomY = barTopY + barH.toFloat()
-
-        sampleBmp.eraseColor(LiquidGlassDrawable.LayerTokens.DARK_BASE_GROUND)
-        var drewAnyCover = false
-        val dimF = navSampleDim.toFloat()
-
-        for (i in 0 until recyclerView.childCount) {
-            val child = recyclerView.getChildAt(i)
-            val childH = child.height
-            if (childH <= 0) continue
-            child.getLocationInWindow(tmpChildLocation)
-            val childTopY = tmpChildLocation[1].toFloat()
-            val childBottomY = childTopY + childH.toFloat()
-            if (childBottomY <= barTopY || childTopY >= barBottomY) continue
-
-            val holder = recyclerView.getChildViewHolder(child) as? LibraryAdapter.EntryViewHolder ?: continue
-            val coverBmp = (holder.iconBadge.drawable as? BitmapDrawable)?.bitmap
-            if (coverBmp != null && !coverBmp.isRecycled) {
-                val overlapTop = ((childTopY - barTopY) / barH.toFloat()) * dimF
-                val overlapBottom = ((childBottomY - barTopY) / barH.toFloat()) * dimF
-                navSampleDstRect.set(0f, overlapTop, dimF, overlapBottom)
-                sampleCanvas.drawBitmap(coverBmp, null, navSampleDstRect, navSamplePaint)
-                drewAnyCover = true
-            }
-        }
-
-        val rawSample = if (drewAnyCover) {
-            sampleBmp.getPixels(navSamplePixels, 0, navSampleDim, 0, 0, navSampleDim, navSampleDim)
-            LiquidGlassDrawable.TabBackdropSamplerMath.computeAverageSample(
-                pixels = navSamplePixels,
-                count = navSamplePixels.size,
-                fallbackArgb = palette.deepBackdrop
-            )
-        } else {
-            LiquidGlassDrawable.TabBackdropSamplerMath.computeAverageSample(
-                pixels = navSamplePixels,
-                count = 0,
-                fallbackArgb = palette.deepBackdrop
-            )
-        }
-
-        val next = LiquidGlassDrawable.TabBackdropSamplerMath.interpolateSample(
-            currentArgb = smoothedNavArgb,
-            currentLum = smoothedNavLum,
-            target = rawSample
-        )
-        smoothedNavArgb = next.argb
-        smoothedNavLum = next.luminance
-        bottomScrubBar.setSampledBackdrop(next.argb, next.luminance)
+    private fun syncBottomScrubBackdropFromPalette() {
+        val backdropArgb = if (isAmoledMode) 0xFF000000.toInt() else palette.deepBackdrop
+        val r = (backdropArgb ushr 16) and 0xFF
+        val g = (backdropArgb ushr 8) and 0xFF
+        val b = backdropArgb and 0xFF
+        val lum = ((0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f).coerceIn(0f, 1f)
+        bottomScrubBar.setSampledBackdrop((0xFF shl 24) or (backdropArgb and 0x00FFFFFF), lum)
     }
 
     private fun matchesQuery(track: Track, q: String): Boolean {
@@ -1495,6 +1581,7 @@ class LibraryView(
         miniPlayerGlass.applyRowTier(LiquidGlassDrawable.SurfaceTier.ACTIVE_ROW)
         miniProgressBar.setAccentColor(newPalette.accentGlow)
         bottomScrubBar.setPalette(newPalette)
+        syncBottomScrubBackdropFromPalette()
         for (item in tabViews) {
             item.setSelectedState(false, newPalette)
         }
@@ -1552,6 +1639,52 @@ class LibraryView(
             } else {
                 iconView.imageTintList = ColorStateList.valueOf(0x8FFFFFFF.toInt())
                 labelView.setTextColor(0x8FFFFFFF.toInt())
+            }
+        }
+    }
+
+    // --- Clipped RecyclerView for Seamless Dock Boundary (zero offscreen fade mask) ---
+
+    private class LibraryMaskRecyclerView(context: Context) : RecyclerView(context) {
+        private var bottomBoundaryOffsetPx: Float = 0f
+
+        fun getBottomBoundaryOffsetPx(): Float = bottomBoundaryOffsetPx
+
+        fun setBottomBoundaryOffsetPx(offsetPx: Float) {
+            val clamped = offsetPx.coerceAtLeast(0f)
+            if (abs(bottomBoundaryOffsetPx - clamped) < 0.25f) return
+            bottomBoundaryOffsetPx = clamped
+            invalidate()
+        }
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN && bottomBoundaryOffsetPx > 0f) {
+                val visibleBottom = (height - bottomBoundaryOffsetPx).coerceAtLeast(0f)
+                if (ev.y > visibleBottom) return false
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+
+        override fun dispatchDraw(canvas: Canvas) {
+            val w = width
+            val h = height
+            if (w <= 0 || h <= 0) {
+                super.dispatchDraw(canvas)
+                return
+            }
+            val visibleBottom = (h - bottomBoundaryOffsetPx).coerceIn(0f, h.toFloat())
+            val saveCount = if (bottomBoundaryOffsetPx > 0.5f) {
+                canvas.save().also {
+                    canvas.clipRect(0f, 0f, w.toFloat(), visibleBottom)
+                }
+            } else {
+                -1
+            }
+
+            super.dispatchDraw(canvas)
+
+            if (saveCount >= 0) {
+                canvas.restoreToCount(saveCount)
             }
         }
     }
@@ -2234,5 +2367,6 @@ class LibraryView(
         const val CHANNEL_NAV_COMPACT = 30
         const val CHANNEL_ROW_STAGGER = 41
         const val CHANNEL_MINI_SWIPE = 42
+        const val CHANNEL_LIST_BOUNDARY = 43
     }
 }

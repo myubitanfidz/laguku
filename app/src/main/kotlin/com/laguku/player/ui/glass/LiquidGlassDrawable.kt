@@ -607,8 +607,11 @@ class LiquidGlassDrawable(
     }
 
     fun setCornerRadius(radiusPx: Float) {
-        if (cornerRadiusPx == radiusPx) return
+        if (abs(cornerRadiusPx - radiusPx) < 0.1f) return
         cornerRadiusPx = radiusPx
+        if (!bounds.isEmpty) {
+            rebuildShaders(bounds)
+        }
         invalidateSelf()
     }
 

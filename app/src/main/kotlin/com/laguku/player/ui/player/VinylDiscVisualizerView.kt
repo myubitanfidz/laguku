@@ -14,17 +14,22 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.widget.FrameLayout
 import com.laguku.player.model.CoverPalette
 import com.laguku.player.ui.glass.CoverPaletteExtractor
 import com.laguku.player.ui.motion.SpringAnimatorHelper
+import kotlin.math.abs
 
 /**
  * Authentic spinning vinyl turntable (1 rev / 15s = 24 deg/s) using Choreographer
  * delta-time rotation, inertial spin-up/coast-down, concentric vinyl grooves,
  * stationary diagonal specular light sheen, 1:1 center label, metallic spindle,
  * and zero-allocation PCM ripple rings.
+ *
+ * Uses a 3-layer GPU hardware-layer stack so rotation animates strictly via [View.rotation]
+ * without re-drawing grooves or shaders on the CPU every frame.
  */
-class VinylDiscVisualizerView(context: Context) : View(context) {
+class VinylDiscVisualizerView(context: Context) : FrameLayout(context) {
 
     /**
      * Pure JVM-testable vinyl turntable rotation physics with inertial spin-up,
@@ -83,6 +88,7 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
 
     private var isPlaying: Boolean = false
     private var isHostActive: Boolean = true
+    private var isModeActive: Boolean = true
     private val turntablePhysics = TurntablePhysics()
     private var lastFrameNs: Long = 0L
     private var choreographerRunning: Boolean = false
@@ -137,6 +143,10 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
     private var cachedSpindleRadius = 0f
     private var cachedMaxAvail = 0f
 
+    private val rippleLayer = RippleOverlayView(context)
+    private val platterView = VinylPlatterView(context)
+    private val sheenLayer = VinylSheenView(context)
+
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             if (!shouldKeepAnimating()) {
@@ -150,9 +160,14 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
             }
             lastFrameNs = frameTimeNanos
 
+            // Exempt platter GPU rotation from ANIMATOR_DURATION_SCALE == 0f (e.g. MIUI Battery Saver)
+            // while still halting when paused, off the Disk tab, or in background/onStop().
             val reducedMotion = SpringAnimatorHelper.isReducedMotionEnabled(context)
-            val spinning = turntablePhysics.step(dtSec, isPlaying, reducedMotion)
+            val spinning = turntablePhysics.step(dtSec, isPlaying, reducedMotion = false)
 
+            platterView.rotation = turntablePhysics.discAngleDeg
+
+            val prevVis = smoothedVisualizerLevel
             smoothedVisualizerLevel += (targetVisualizerLevel - smoothedVisualizerLevel) * 0.25f
             if (!reducedMotion && (smoothedVisualizerLevel > 0.01f || isPlaying)) {
                 for (i in ringPhases.indices) {
@@ -160,14 +175,19 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
                 }
             }
 
+            if (smoothedVisualizerLevel > 0.01f || prevVis > 0.01f) {
+                rippleLayer.invalidate()
+            }
+
             if (!spinning && !isPlaying && smoothedVisualizerLevel <= 0.01f) {
                 smoothedVisualizerLevel = 0f
-                invalidate()
+                if (prevVis > 0.01f) {
+                    rippleLayer.invalidate()
+                }
                 stopLoop()
                 return
             }
 
-            invalidate()
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
@@ -183,11 +203,20 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
 
     init {
         isClickable = true
+        clipChildren = false
+        clipToPadding = false
+        addView(rippleLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(platterView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(sheenLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
     fun setPalette(newPalette: CoverPalette) {
+        if (palette == newPalette) return
         palette = newPalette
-        invalidate()
+        platterView.invalidate()
+        if (smoothedVisualizerLevel > 0.01f) {
+            rippleLayer.invalidate()
+        }
     }
 
     fun animateTrackTransition(direction: Int) {
@@ -205,18 +234,21 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
         discShader = discBitmap?.let { BitmapShader(it, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) }
         artPaint.shader = discShader
         updateShaderMatrix()
-        invalidate()
+        platterView.invalidate()
     }
 
     fun setPlaying(playing: Boolean) {
-        if (this.isPlaying == playing) return
         this.isPlaying = playing
         updateLoopState()
     }
 
     fun setHostActive(active: Boolean) {
-        if (isHostActive == active) return
         isHostActive = active
+        updateLoopState()
+    }
+
+    fun setModeActive(active: Boolean) {
+        isModeActive = active
         updateLoopState()
     }
 
@@ -226,8 +258,10 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
 
     fun setVisualizerLevel(level: Float) {
         targetVisualizerLevel = level.coerceIn(0f, 1f)
-        if (!isPlaying || !isHostActive || visibility != VISIBLE) {
+        if (!isPlaying || !isHostActive || !isModeActive || visibility != VISIBLE) {
             smoothedVisualizerLevel = 0f
+        } else if (targetVisualizerLevel > 0.01f && !choreographerRunning) {
+            updateLoopState()
         }
     }
 
@@ -247,9 +281,25 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
             grooveRadii[i] = grooveStart + span * frac
         }
 
+        platterView.pivotX = w * 0.5f
+        platterView.pivotY = h * 0.5f
+        platterView.rotation = turntablePhysics.discAngleDeg
+
         sheenPaint.shader = SweepGradient(0f, 0f, SHEEN_COLORS, SHEEN_POSITIONS)
         ensureDefaultCover()
         updateShaderMatrix()
+        platterView.invalidate()
+        sheenLayer.invalidate()
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        updateLoopState()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        updateLoopState()
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
@@ -268,10 +318,11 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
     }
 
     private fun shouldKeepAnimating(): Boolean {
-        if (SpringAnimatorHelper.isReducedMotionEnabled(context)) return false
         return isHostActive &&
+            isModeActive &&
             isAttachedToWindow &&
             visibility == VISIBLE &&
+            isShown &&
             (isPlaying || turntablePhysics.currentSpeedDegPerSec > COAST_STOP_EPSILON || smoothedVisualizerLevel > 0.01f)
     }
 
@@ -280,9 +331,12 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
             startLoop()
         } else {
             stopLoop()
-            if (!isHostActive || visibility != VISIBLE || SpringAnimatorHelper.isReducedMotionEnabled(context)) {
+            if (!isHostActive || !isModeActive || visibility != VISIBLE) {
                 turntablePhysics.stopSpeedOnly()
-                smoothedVisualizerLevel = 0f
+                if (smoothedVisualizerLevel > 0f) {
+                    smoothedVisualizerLevel = 0f
+                    rippleLayer.invalidate()
+                }
             }
         }
     }
@@ -330,17 +384,20 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
         shader.setLocalMatrix(matrix)
     }
 
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        if (width <= 0 || height <= 0 || cachedDiscRadius <= 0f) return
-        val cx = width * 0.5f
-        val cy = height * 0.5f
-        val discRadius = cachedDiscRadius
-        val maxRippleExpand = cachedMaxAvail - discRadius
+    private inner class RippleOverlayView(context: Context) : View(context) {
+        init {
+            isClickable = false
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
 
-        // 1. Concentric PCM ripple rings at outer edge
-        val vis = smoothedVisualizerLevel
-        if (vis > 0.01f && maxRippleExpand > 2f) {
+        override fun onDraw(canvas: Canvas) {
+            val vis = smoothedVisualizerLevel
+            if (vis <= 0.01f || width <= 0 || height <= 0 || cachedDiscRadius <= 0f) return
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            val discRadius = cachedDiscRadius
+            val maxRippleExpand = cachedMaxAvail - discRadius
+            if (maxRippleExpand <= 2f) return
             val accentRgb = palette.accentGlow and 0x00FFFFFF
             for (i in ringPhases.indices) {
                 val phase = ringPhases[i]
@@ -353,40 +410,63 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
                 }
             }
         }
+    }
 
-        // 2. Rotating Vinyl Platter + Grooves + 1:1 Center Label
-        canvas.save()
-        canvas.translate(cx, cy)
-        canvas.rotate(turntablePhysics.discAngleDeg)
-
-        canvas.drawCircle(0f, 0f, discRadius, vinylBasePaint)
-        for (i in 0 until GROOVE_COUNT) {
-            vinylGroovePaint.color = if (i % 3 == 0) 0x16FFFFFF else 0x0BFFFFFF
-            canvas.drawCircle(0f, 0f, grooveRadii[i], vinylGroovePaint)
+    private inner class VinylPlatterView(context: Context) : View(context) {
+        init {
+            isClickable = false
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            setLayerType(LAYER_TYPE_HARDWARE, null)
         }
-        canvas.drawCircle(0f, 0f, discRadius - vinylRimPaint.strokeWidth * 0.5f, vinylRimPaint)
 
-        val labelRadius = cachedLabelRadius
-        if (discShader != null) {
-            canvas.drawCircle(0f, 0f, labelRadius, artPaint)
-        } else if (defaultCoverShader != null) {
-            canvas.drawCircle(0f, 0f, labelRadius, defaultArtPaint)
-        } else {
-            labelFallbackPaint.color = (0xFF shl 24) or (palette.glassTint and 0x00FFFFFF)
-            canvas.drawCircle(0f, 0f, labelRadius, labelFallbackPaint)
+        override fun onDraw(canvas: Canvas) {
+            if (width <= 0 || height <= 0 || cachedDiscRadius <= 0f) return
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            val discRadius = cachedDiscRadius
+
+            canvas.save()
+            canvas.translate(cx, cy)
+
+            canvas.drawCircle(0f, 0f, discRadius, vinylBasePaint)
+            for (i in 0 until GROOVE_COUNT) {
+                vinylGroovePaint.color = if (i % 3 == 0) 0x16FFFFFF else 0x0BFFFFFF
+                canvas.drawCircle(0f, 0f, grooveRadii[i], vinylGroovePaint)
+            }
+            canvas.drawCircle(0f, 0f, discRadius - vinylRimPaint.strokeWidth * 0.5f, vinylRimPaint)
+
+            val labelRadius = cachedLabelRadius
+            if (discShader != null) {
+                canvas.drawCircle(0f, 0f, labelRadius, artPaint)
+            } else if (defaultCoverShader != null) {
+                canvas.drawCircle(0f, 0f, labelRadius, defaultArtPaint)
+            } else {
+                labelFallbackPaint.color = (0xFF shl 24) or (palette.glassTint and 0x00FFFFFF)
+                canvas.drawCircle(0f, 0f, labelRadius, labelFallbackPaint)
+            }
+            canvas.drawCircle(0f, 0f, labelRadius, labelRimPaint)
+
+            canvas.drawCircle(0f, 0f, cachedSpindleRadius, centerHolePaint)
+            canvas.drawCircle(0f, 0f, cachedSpindleRadius, spindleRingPaint)
+            canvas.restore()
         }
-        canvas.drawCircle(0f, 0f, labelRadius, labelRimPaint)
+    }
 
-        canvas.drawCircle(0f, 0f, cachedSpindleRadius, centerHolePaint)
-        canvas.drawCircle(0f, 0f, cachedSpindleRadius, spindleRingPaint)
-        canvas.restore()
+    private inner class VinylSheenView(context: Context) : View(context) {
+        init {
+            isClickable = false
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            setLayerType(LAYER_TYPE_HARDWARE, null)
+        }
 
-        // 3. Stationary Diagonal Light Sheen across spinning vinyl surface
-        if (sheenPaint.shader != null) {
+        override fun onDraw(canvas: Canvas) {
+            if (width <= 0 || height <= 0 || cachedDiscRadius <= 0f || sheenPaint.shader == null) return
+            val cx = width * 0.5f
+            val cy = height * 0.5f
             canvas.save()
             canvas.translate(cx, cy)
             canvas.rotate(-35f)
-            canvas.drawCircle(0f, 0f, discRadius, sheenPaint)
+            canvas.drawCircle(0f, 0f, cachedDiscRadius, sheenPaint)
             canvas.restore()
         }
     }
@@ -409,7 +489,7 @@ class VinylDiscVisualizerView(context: Context) : View(context) {
                 if (!collapseTriggered) {
                     val dx = event.rawX - downX
                     val dy = event.rawY - downY
-                    if (dy > touchSlop * 5f && dy > kotlin.math.abs(dx) * 1.4f) {
+                    if (dy > touchSlop * 5f && dy > abs(dx) * 1.4f) {
                         collapseTriggered = true
                         onCollapse?.invoke()
                         return true

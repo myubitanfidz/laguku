@@ -3,6 +3,7 @@ package com.laguku.player.ui.glass
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Fast 2-pass StackBlur for 64x64 adaptive backdrop generation and memory-safe micro cover decoding.
@@ -10,6 +11,7 @@ import kotlin.math.abs
 object StackBlur {
 
     private const val DEFAULT_RADIUS = 12
+    private const val DEFAULT_MICRO_BLUR_RADIUS = 10
     private const val MAX_RADIUS = 64
     private const val BACKDROP_SIZE = 64
 
@@ -19,6 +21,30 @@ object StackBlur {
     private const val SCRIM_R = 0x08
     private const val SCRIM_G = 0x0A
     private const val SCRIM_B = 0x0F
+
+    /**
+     * Pure JVM saturation/vibrance booster operating on ARGB [pixels] relative to Rec.709 luminance.
+     * Returns a newly boosted IntArray without mutating [pixels].
+     */
+    fun boostVibrancePixels(pixels: IntArray, factor: Float = 1.6f): IntArray {
+        if (pixels.isEmpty()) return IntArray(0)
+        val f = factor.coerceIn(1f, 2.5f)
+        if (f <= 1.001f) return pixels.copyOf()
+        val out = IntArray(pixels.size)
+        for (i in pixels.indices) {
+            val px = pixels[i]
+            val a = px and 0xFF000000.toInt()
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
+            val nr = (luma + (r - luma) * f).roundToInt().coerceIn(0, 255)
+            val ng = (luma + (g - luma) * f).roundToInt().coerceIn(0, 255)
+            val nb = (luma + (b - luma) * f).roundToInt().coerceIn(0, 255)
+            out[i] = a or (nr shl 16) or (ng shl 8) or nb
+        }
+        return out
+    }
 
     /**
      * Pure JVM 2-pass StackBlur over an ARGB [pixels] buffer of [width] x [height].
@@ -311,6 +337,42 @@ object StackBlur {
             blurred[i] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
         }
 
+        return Bitmap.createBitmap(
+            blurred,
+            BACKDROP_SIZE,
+            BACKDROP_SIZE,
+            Bitmap.Config.ARGB_8888
+        )
+    }
+
+    /**
+     * Produces a luminous 64x64 micro-texture (~16 KB) from [source] by boosting color vibrance
+     * BEFORE applying smooth [blurPixels], without baking a dark scrim so GPU layers stay vivid.
+     */
+    fun createVibrantMicroBackdrop(
+        source: Bitmap,
+        vibranceFactor: Float = 1.6f,
+        radius: Int = DEFAULT_MICRO_BLUR_RADIUS
+    ): Bitmap? {
+        if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
+        val scaled = if (source.width == BACKDROP_SIZE &&
+            source.height == BACKDROP_SIZE &&
+            source.config == Bitmap.Config.ARGB_8888
+        ) {
+            source
+        } else {
+            Bitmap.createScaledBitmap(source, BACKDROP_SIZE, BACKDROP_SIZE, true)
+        }
+        val pixels = IntArray(BACKDROP_SIZE * BACKDROP_SIZE)
+        scaled.getPixels(pixels, 0, BACKDROP_SIZE, 0, 0, BACKDROP_SIZE, BACKDROP_SIZE)
+        if (scaled !== source) {
+            scaled.recycle()
+        }
+        val vibrant = boostVibrancePixels(pixels, vibranceFactor)
+        val blurred = blurPixels(vibrant, BACKDROP_SIZE, BACKDROP_SIZE, radius)
+        for (i in blurred.indices) {
+            blurred[i] = (0xFF shl 24) or (blurred[i] and 0x00FFFFFF)
+        }
         return Bitmap.createBitmap(
             blurred,
             BACKDROP_SIZE,

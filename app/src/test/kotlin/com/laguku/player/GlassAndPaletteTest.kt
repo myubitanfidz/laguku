@@ -59,6 +59,26 @@ class GlassAndPaletteTest {
     }
 
     @Test
+    fun boostVibrancePixels_amplifiesChromaPreservesNeutralGrayAndHandlesEdgeCases() {
+        assertEquals(0, StackBlur.boostVibrancePixels(IntArray(0)).size)
+
+        // Pure neutral grays remain unchanged regardless of vibrance factor
+        val gray = intArrayOf(0xFF808080.toInt(), 0xFF202020.toInt())
+        val grayOut = StackBlur.boostVibrancePixels(gray, factor = 1.7f)
+        assertArrayEquals(gray, grayOut)
+
+        // Saturated pixel increases channel separation from luminance while preserving alpha
+        val mutedRed = 0xAA905050.toInt()
+        val boosted = StackBlur.boostVibrancePixels(intArrayOf(mutedRed), factor = 1.6f)
+        val outPx = boosted[0]
+        assertEquals(0xAA, (outPx ushr 24) and 0xFF)
+        val outR = (outPx ushr 16) and 0xFF
+        val outG = (outPx ushr 8) and 0xFF
+        assertTrue("Expected boosted red channel > original 0x90, got $outR", outR > 0x90)
+        assertTrue("Expected green channel < original 0x50, got $outG", outG < 0x50)
+    }
+
+    @Test
     fun coverPalette_extractsDistinctColorsFromSyntheticBuffers() {
         val width = 32
         val height = 32

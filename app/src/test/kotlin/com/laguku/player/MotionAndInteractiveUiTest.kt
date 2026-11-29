@@ -605,15 +605,18 @@ class MotionAndInteractiveUiTest {
     }
 
     @Test
-    fun activeTrackMetadata_hasZeroDarkBoxAndKeepsQualityBadgeGlass() {
+    fun activeTrackMetadata_hasZeroDarkBoxAndMovesTrackInfoIntoPopover() {
         val npSource = File("src/main/kotlin/com/laguku/player/ui/player/NowPlayingView.kt").readText()
         assertFalse(npSource.contains("metadataGlass"))
+        assertFalse(npSource.contains("qualityBadgeGlass"))
+        assertFalse(npSource.contains("private val passiveHeader"))
         assertFalse(npSource.contains("dockIconGlassFav"))
         assertFalse(npSource.contains("dockIconGlassQueue"))
         assertFalse(npSource.contains("abTempoRow"))
         assertFalse(npSource.contains("private val secondaryDockRow"))
         assertTrue(npSource.contains("metadataBlock.apply {\n            orientation = LinearLayout.VERTICAL\n            background = null") || npSource.contains("metadataBlock.apply {\r\n            orientation = LinearLayout.VERTICAL\r\n            background = null"))
-        assertTrue(npSource.contains("background = qualityBadgeGlass"))
+        assertTrue(npSource.contains("popoverTrackInfoBlock"))
+        assertTrue(npSource.contains("utilityPopoverContent.addView(\n            popoverTrackInfoBlock") || npSource.contains("utilityPopoverContent.addView(\r\n            popoverTrackInfoBlock"))
 
         val onTrackChangedBody = npSource.substringAfter("fun onTrackChanged(").substringBefore("private fun triggerTrackNavigation")
         assertFalse(onTrackChangedBody.contains("background"))
@@ -925,7 +928,8 @@ class MotionAndInteractiveUiTest {
         assertFalse(lvSource.contains("bottomDissolutionEdge"))
         assertTrue(lvSource.contains("listContainer.apply {\n            background = null") || lvSource.contains("listContainer.apply {\r\n            background = null"))
         assertTrue(lvSource.contains("bottomMargin = dp(LibraryLayoutSpec.ROW_SPACING_DP.toInt())"))
-        assertTrue(lvSource.contains("isVerticalFadingEdgeEnabled = true"))
+        assertTrue(lvSource.contains("isVerticalFadingEdgeEnabled = false"))
+        assertFalse(lvSource.contains("DST_OUT"))
 
         // Strict Two-Layer Separation: LibraryAdapter uses solid opaque Content Layer cards (14dp + DARK_HAIRLINE), never LiquidGlassDrawable
         val adapterSource = lvSource.substringAfter("private class LibraryAdapter")
@@ -1130,19 +1134,19 @@ class MotionAndInteractiveUiTest {
     @Test
     fun lyricsHeaderLayoutMath_anchorsBelowTopHeaderWithoutOverlapAcrossDensities() {
         for (density in listOf(1f, 2f, 3f, 3.5f)) {
-            val topHeaderBottom = 56f * density
+            val topHeaderBottom = 44f * density
             val stageFrameTop = topHeaderBottom + 6f * density
             val geom = NowPlayingView.LyricsHeaderLayoutMath.computeGeometry(
                 topHeaderBottomPx = topHeaderBottom,
                 stageFrameTopPx = stageFrameTop,
                 density = density
             )
-            val minHeaderTop = topHeaderBottom + 14f * density
-            val minListTop = geom.lyricsHeaderTopY + 58f * density
-            assertTrue("lyricsHeaderTopY must sit >= topHeaderBottom + 14dp", geom.lyricsHeaderTopY >= minHeaderTop - 0.01f)
-            assertTrue("lyricsListTopY must sit >= lyricsHeaderTopY + 58dp", geom.lyricsListTopY >= minListTop - 0.01f)
+            val minHeaderTop = topHeaderBottom + NowPlayingView.LyricsHeaderLayoutMath.HEADER_TOP_GAP_DP * density
+            val minListTop = geom.lyricsHeaderTopY + (NowPlayingView.LyricsHeaderLayoutMath.MINI_COVER_SIZE_DP + NowPlayingView.LyricsHeaderLayoutMath.LIST_TOP_GAP_DP) * density
+            assertTrue("lyricsHeaderTopY must sit >= topHeaderBottom + 8dp", geom.lyricsHeaderTopY >= minHeaderTop - 0.01f)
+            assertTrue("lyricsListTopY must sit >= lyricsHeaderTopY + 54dp", geom.lyricsListTopY >= minListTop - 0.01f)
             assertEquals(geom.lyricsHeaderTopY + 22f * density, geom.miniCoverCenterY, 0.01f)
-            assertTrue("lyricsContainerTopOffsetPx must clear mini cover + gap", geom.lyricsContainerTopOffsetPx >= 66f * density - 0.01f)
+            assertTrue("lyricsContainerTopOffsetPx must clear mini cover + gap", geom.lyricsContainerTopOffsetPx >= 56f * density - 0.01f)
         }
     }
 
@@ -1333,5 +1337,188 @@ class MotionAndInteractiveUiTest {
         assertEquals(0, InteractiveGlassScrubView.ScrubMath.nearestSlotIndex(50f, FloatArray(0)))
         assertEquals(0, InteractiveGlassScrubView.ScrubMath.nearestSlotIndex(50f, floatArrayOf(100f)))
         assertEquals(0f, InteractiveGlassScrubView.PartialMaskClipMath.computeSlotOverlapFraction(0f, 0f, 10f, 50f), 0.001f)
+    }
+
+    @Test
+    fun v210_nowPlayingRemovesRedundantButtonsAndCentralizesMenu() {
+        val npSource = File("src/main/kotlin/com/laguku/player/ui/player/NowPlayingView.kt").readText()
+        assertFalse(npSource.contains("lyricTunerToggleBtn"))
+        assertFalse(npSource.contains("lyricTunerToggleGlass"))
+        assertFalse(npSource.contains("audioLabBtn"))
+        assertFalse(npSource.contains("audioLabBtnGlass"))
+
+        // Mode scrub pill fills the bottom mode row symmetrically without adjacent Audio Lab button
+        val modeRowBlock = npSource.substringAfter("bottomModeRow.apply").substringBefore("collapsibleDockControls.addView(")
+        assertTrue(modeRowBlock.contains("LayoutParams(LayoutParams.MATCH_PARENT, dp(48))"))
+        assertFalse(modeRowBlock.contains("marginEnd"))
+
+        // All utility and lyric actions centralized in ••• popover
+        val popoverBlock = npSource.substringAfter("private fun buildUtilityPopoverOverlay()").substringBefore("private fun createPopoverHairline()")
+        assertTrue(popoverBlock.contains("R.string.audio_lab_short"))
+        assertTrue(popoverBlock.contains("R.string.menu_lyric_tuner"))
+        assertTrue(popoverBlock.contains("R.string.menu_search_online_lyrics"))
+        assertTrue(popoverBlock.contains("R.string.menu_tap_to_sync"))
+        assertTrue(popoverBlock.contains("R.string.share_quote_card_label"))
+        assertTrue(popoverBlock.contains("R.string.queue_title"))
+        assertTrue(popoverBlock.contains("R.string.shortcut_amoled_short"))
+    }
+
+    @Test
+    fun v210_vinylAndPerformanceOptimizationsUseGpuRotationStaticAmbientAndNoScrollPixelSampling() {
+        val vinylSource = File("src/main/kotlin/com/laguku/player/ui/player/VinylDiscVisualizerView.kt").readText()
+        assertTrue(vinylSource.contains("platterView.rotation = turntablePhysics.discAngleDeg"))
+        assertTrue(vinylSource.contains("setLayerType(LAYER_TYPE_HARDWARE, null)"))
+        assertTrue(vinylSource.contains("fun setModeActive(active: Boolean)"))
+        val setPlayingBody = vinylSource.substringAfter("fun setPlaying(playing: Boolean)").substringBefore("fun setHostActive(")
+        assertFalse("setPlaying must not short-circuit updateLoopState()", setPlayingBody.contains("if (this.isPlaying == playing) return"))
+
+        val lvSource = File("src/main/kotlin/com/laguku/player/ui/library/LibraryView.kt").readText()
+        assertFalse(lvSource.contains("sampleBottomTabBackdrop"))
+        assertFalse(lvSource.contains("getPixels("))
+
+        val npSource = File("src/main/kotlin/com/laguku/player/ui/player/NowPlayingView.kt").readText()
+        val meshBlock = npSource.substringAfter("private class AmbientMeshBackdropView").substringBefore("private class DiscCenterOverlayView")
+        assertTrue("AmbientMeshBackdropView must use dual GPU hardware layers", meshBlock.contains("setLayerType(LAYER_TYPE_HARDWARE, null)"))
+        assertTrue(meshBlock.contains("layerPrimary.rotation = primaryAngleDeg"))
+        assertTrue(meshBlock.contains("layerSecondary.rotation = secondaryAngleDeg"))
+        assertTrue(meshBlock.contains("BitmapShader(ditherBitmap"))
+
+        val lyricsSource = File("src/main/kotlin/com/laguku/player/ui/player/LyricsRecyclerAdapter.kt").readText()
+        assertTrue(lyricsSource.contains("isViewInViewport"))
+        assertTrue(lyricsSource.contains("refreshVisibleBlurEffects"))
+    }
+
+    @Test
+    fun v210_lyricsFullscreenGrabberController_tracksOneToOneAndRestoresOnTapOrFlick() {
+        val ctrl = NowPlayingView.LyricsFullscreenGrabberController()
+        assertFalse(ctrl.isFullscreen)
+        assertEquals(0f, ctrl.currentGlassAlpha(), 0.0001f)
+        assertEquals(0x1AFFFFFF, ctrl.currentBarColor())
+
+        // Touch down illuminates glass and bar immediately
+        ctrl.onTouchDown(rawY = 1200f, nowMs = 1_000L)
+        assertEquals(1f, ctrl.currentGlassAlpha(), 0.0001f)
+        assertEquals(0xCCFFFFFF.toInt(), ctrl.currentBarColor())
+
+        // Dragging down 50% of 400px travel maps 1:1 to progress = 0.50f and commits fullscreen
+        val pMid = ctrl.onTouchMove(rawY = 1400f, nowMs = 1_100L, travelDistancePx = 400f, touchSlopPx = 12f)
+        assertEquals(0.50f, pMid, 0.001f)
+        val commit = ctrl.onTouchRelease(rawY = 1400f, isCancel = false, travelDistancePx = 400f)
+        assertTrue(commit.targetFullscreen)
+        assertFalse(commit.wasTap)
+        assertTrue(ctrl.isFullscreen)
+        assertEquals(0f, ctrl.currentGlassAlpha(), 0.0001f)
+        assertEquals(0x1AFFFFFF, ctrl.currentBarColor())
+
+        // Tapping bottom line while fullscreen restores dock controls
+        ctrl.onTouchDown(rawY = 2000f, nowMs = 2_000L)
+        val tapRestore = ctrl.onTouchRelease(rawY = 2000f, isCancel = false, travelDistancePx = 400f)
+        assertTrue(tapRestore.wasTap)
+        assertFalse(tapRestore.targetFullscreen)
+        assertFalse(ctrl.isFullscreen)
+    }
+
+    @Test
+    fun v210_fullPillRadiusAndLibraryDockBoundaryWithIme_computeExactGeometry() {
+        assertEquals(30f, InteractiveGlassScrubView.PartialMaskClipMath.computeFullPillRadius(60f), 0.0001f)
+        assertEquals(24f, InteractiveGlassScrubView.PartialMaskClipMath.computeFullPillRadius(48f), 0.0001f)
+        assertEquals(0f, InteractiveGlassScrubView.PartialMaskClipMath.computeFullPillRadius(-5f), 0.0001f)
+
+        val d = 2f
+        val idle = LibraryView.DockBoundaryMath.computeTargetListBottomInsetPx(
+            navBottomPx = 48,
+            imeBottomPx = 0,
+            density = d,
+            hasMiniPlayer = false,
+            searchVisible = false,
+            playlistActionsVisible = false,
+            imeSearchActive = false,
+            navRowHeightPx = 120,
+            miniPlayerHeightPx = 128,
+            searchBoxHeightPx = 96,
+            playlistActionsHeightPx = 96
+        )
+        val playing = LibraryView.DockBoundaryMath.computeTargetListBottomInsetPx(
+            navBottomPx = 48,
+            imeBottomPx = 0,
+            density = d,
+            hasMiniPlayer = true,
+            searchVisible = false,
+            playlistActionsVisible = false,
+            imeSearchActive = false,
+            navRowHeightPx = 120,
+            miniPlayerHeightPx = 128,
+            searchBoxHeightPx = 96,
+            playlistActionsHeightPx = 96
+        )
+        val searching = LibraryView.DockBoundaryMath.computeTargetListBottomInsetPx(
+            navBottomPx = 48,
+            imeBottomPx = 0,
+            density = d,
+            hasMiniPlayer = true,
+            searchVisible = true,
+            playlistActionsVisible = false,
+            imeSearchActive = false,
+            navRowHeightPx = 120,
+            miniPlayerHeightPx = 128,
+            searchBoxHeightPx = 96,
+            playlistActionsHeightPx = 96
+        )
+        val imeActive = LibraryView.DockBoundaryMath.computeTargetListBottomInsetPx(
+            navBottomPx = 48,
+            imeBottomPx = 680,
+            density = d,
+            hasMiniPlayer = true,
+            searchVisible = true,
+            playlistActionsVisible = false,
+            imeSearchActive = true,
+            navRowHeightPx = 120,
+            miniPlayerHeightPx = 128,
+            searchBoxHeightPx = 96,
+            playlistActionsHeightPx = 96
+        )
+        assertTrue("Playing inset ($playing) must exceed idle ($idle)", playing > idle)
+        assertTrue("Search inset ($searching) must exceed playing ($playing)", searching > playing)
+        assertTrue("IME inset ($imeActive) must clear keyboard + search box", imeActive > 680 + 96)
+
+        val mainSrc = File("src/main/kotlin/com/laguku/player/MainActivity.kt").readText()
+        assertTrue(mainSrc.contains("WindowInsetsCompat.Type.ime()"))
+        assertTrue(mainSrc.contains("isLyricsFullscreen()"))
+    }
+
+    @Test
+    fun v220_appleMusicCapsuleSliderMath_scalesRailAndResistsEdges() {
+        assertEquals(15f, WaveformPillSeekBarView.CapsuleSliderMath.computeRailHeightPx(0f, 3f), 0.001f)
+        assertEquals(33f, WaveformPillSeekBarView.CapsuleSliderMath.computeRailHeightPx(1f, 3f), 0.001f)
+        assertEquals(24f, WaveformPillSeekBarView.CapsuleSliderMath.computeRailHeightPx(0.5f, 3f), 0.001f)
+
+        val maxStretch = 24f
+        assertEquals(0f, WaveformPillSeekBarView.CapsuleSliderMath.computeRubberBandOvershootPx(0f, maxStretch), 0.0001f)
+        val pullRight = WaveformPillSeekBarView.CapsuleSliderMath.computeRubberBandOvershootPx(80f, maxStretch)
+        val pullLeft = WaveformPillSeekBarView.CapsuleSliderMath.computeRubberBandOvershootPx(-80f, maxStretch)
+        assertTrue(pullRight > 0f && pullRight < maxStretch)
+        assertEquals(-pullRight, pullLeft, 0.0001f)
+
+        assertEquals(0xE6FFFFFF.toInt(), WaveformPillSeekBarView.CapsuleSliderMath.computeFillColor(0f))
+        assertEquals(0xFFFFFFFF.toInt(), WaveformPillSeekBarView.CapsuleSliderMath.computeFillColor(1f))
+    }
+
+    @Test
+    fun v220_miuiSafeVinylRotationFluidBackdropAndSkipsWaveformScan() {
+        val vinylSource = File("src/main/kotlin/com/laguku/player/ui/player/VinylDiscVisualizerView.kt").readText()
+        val doFrameBody = vinylSource.substringAfter("override fun doFrame").substringBefore("override fun onDoubleTap")
+        assertTrue(doFrameBody.contains("turntablePhysics.step(dtSec, isPlaying, reducedMotion = false)"))
+        val keepAnimBody = vinylSource.substringAfter("private fun shouldKeepAnimating()").substringBefore("private fun updateLoopState()")
+        assertFalse(keepAnimBody.contains("isReducedMotionEnabled"))
+
+        val mainSource = File("src/main/kotlin/com/laguku/player/MainActivity.kt").readText()
+        val processTrackBody = mainSource.substringAfter("private fun processTrackArtworkAndLyricsAsync").substringBefore("private fun applyPaletteAndBackdrop")
+        assertFalse(processTrackBody.contains("extractWaveformBars"))
+        assertTrue(processTrackBody.contains("StackBlur.createVibrantMicroBackdrop"))
+
+        val npSource = File("src/main/kotlin/com/laguku/player/ui/player/NowPlayingView.kt").readText()
+        val stageMethod = npSource.substringAfter("private fun applyStageTransition(").substringBefore("private fun syncVinylCenterMetadata")
+        assertTrue(stageMethod.contains("showCover || showAura"))
+        assertTrue(stageMethod.contains("coverAuraView.visibility"))
     }
 }

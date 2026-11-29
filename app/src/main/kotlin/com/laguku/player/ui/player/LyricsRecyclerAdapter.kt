@@ -489,7 +489,7 @@ class LyricsRecyclerAdapter(
                     holder.focusSolver.stiffness = LyricMotionSpec.SPRING_STIFFNESS
                     holder.focusSolver.dampingRatio = LyricMotionSpec.SPRING_DAMPING_RATIO
                     val settled = holder.focusSolver.step(dtSec)
-                    applyFocusVisuals(holder, pos, holder.focusSolver.value)
+                    applyFocusVisuals(holder, pos, holder.focusSolver.value, allowBlurUpdate = settled)
                     if (settled) {
                         holder.focusActive = false
                     } else {
@@ -771,8 +771,23 @@ class LyricsRecyclerAdapter(
         accentColorRaw = accentGlow
         accentTranslationFocusedColor = computeSoftAccentColor(accentGlow, focused = true)
         accentTranslationMutedColor = computeSoftAccentColor(accentGlow, focused = false)
-        if (lines.isNotEmpty()) {
-            notifyItemRangeChanged(0, lines.size, PAYLOAD_STATE)
+        val rv = attachedRecyclerView
+        if (rv != null) {
+            for (i in 0 until rv.childCount) {
+                val holder = rv.getChildViewHolder(rv.getChildAt(i)) as? LyricViewHolder ?: continue
+                val pos = holder.bindingAdapterPosition
+                if (pos in lines.indices) {
+                    val subColor = LyricMotionMath.interpolateColor(
+                        accentTranslationMutedColor,
+                        accentTranslationFocusedColor,
+                        holder.focusProgress
+                    )
+                    if (holder.subText.currentTextColor != subColor) {
+                        holder.subText.setTextColor(subColor)
+                    }
+                    bindInterludeForHolder(holder, pos)
+                }
+            }
         }
     }
 
@@ -1002,6 +1017,7 @@ class LyricsRecyclerAdapter(
             ellipsize = null
             setTextSize(TypedValue.COMPLEX_UNIT_SP, SIZE_PRIMARY_SP)
             typeface = TYPEFACE_BOLD
+            letterSpacing = -0.015f
             setLineSpacing(2f * density, 1.14f)
         }
         val romanizedTv = TextView(parent.context).apply {
@@ -1123,6 +1139,10 @@ class LyricsRecyclerAdapter(
         holder.rowView.translationY = 0f
         holder.rowView.updateTapGlow(0f)
         holder.mainText.setSweepProgress(active = false, charProgress = 0f)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && holder.appliedBlurIndex != 0) {
+            holder.rowView.setRenderEffect(null)
+            holder.appliedBlurIndex = 0
+        }
         super.onViewRecycled(holder)
     }
 
@@ -1180,7 +1200,38 @@ class LyricsRecyclerAdapter(
         }
     }
 
-    private fun applyFocusVisuals(holder: LyricViewHolder, position: Int, focusProgress: Float) {
+    fun refreshVisibleBlurEffects(recyclerView: RecyclerView) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val rvHeight = recyclerView.height
+        for (i in 0 until recyclerView.childCount) {
+            val child = recyclerView.getChildAt(i)
+            val holder = recyclerView.getChildViewHolder(child) as? LyricViewHolder ?: continue
+            val pos = holder.bindingAdapterPosition
+            if (pos !in lines.indices) continue
+            val inViewport = rvHeight > 0 && child.bottom > 0 && child.top < rvHeight
+            val blurIdx = if (!inViewport) {
+                0
+            } else {
+                val dist = if (activeIndex >= 0) abs(pos - activeIndex) else -1
+                LyricMotionMath.selectBlurPoolIndex(holder.targetFocus, dist, synced, selectionMode)
+            }
+            if (holder.appliedBlurIndex != blurIdx) {
+                holder.appliedBlurIndex = blurIdx
+                holder.rowView.setRenderEffect(BLUR_POOL[blurIdx])
+            }
+        }
+    }
+
+    private fun isViewInViewport(view: View, rv: RecyclerView?): Boolean {
+        return rv != null && view.parent === rv && rv.height > 0 && view.bottom > 0 && view.top < rv.height
+    }
+
+    private fun applyFocusVisuals(
+        holder: LyricViewHolder,
+        position: Int,
+        focusProgress: Float,
+        allowBlurUpdate: Boolean = true
+    ) {
         val row = holder.rowView
         val clamped = focusProgress.coerceIn(0f, 1f)
         holder.focusProgress = clamped
@@ -1191,7 +1242,19 @@ class LyricsRecyclerAdapter(
         val scale = LyricMotionMath.computeFocusScale(clamped)
         row.scaleX = scale
         row.scaleY = scale
-        row.alpha = LyricMotionMath.computeFocusAlpha(clamped)
+        val baseAlpha = LyricMotionMath.computeFocusAlpha(clamped)
+        val dist = if (activeIndex >= 0) abs(position - activeIndex) else 0
+        val tierFactor = if (synced && !selectionMode && activeIndex >= 0) {
+            when {
+                dist <= 1 -> 1.0f
+                dist == 2 -> 0.80f
+                else -> 0.65f
+            }
+        } else {
+            1.0f
+        }
+        val effectiveTier = tierFactor + (1.0f - tierFactor) * clamped
+        row.alpha = baseAlpha * effectiveTier
 
         val mainColor = LyricMotionMath.interpolateColor(holder.unfocusedMainColor, holder.focusedMainColor, clamped)
         val romColor = LyricMotionMath.interpolateColor(COLOR_ROM_INACTIVE, COLOR_ROM_ACTIVE, clamped)
@@ -1200,9 +1263,13 @@ class LyricsRecyclerAdapter(
         if (holder.romanizedText.currentTextColor != romColor) holder.romanizedText.setTextColor(romColor)
         if (holder.subText.currentTextColor != subColor) holder.subText.setTextColor(subColor)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val dist = if (activeIndex >= 0) abs(position - activeIndex) else -1
-            val blurIdx = LyricMotionMath.selectBlurPoolIndex(clamped, dist, synced, selectionMode)
+        if (allowBlurUpdate && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val blurIdx = if (!isViewInViewport(row, attachedRecyclerView)) {
+                0
+            } else {
+                val activeDist = if (activeIndex >= 0) abs(position - activeIndex) else -1
+                LyricMotionMath.selectBlurPoolIndex(holder.targetFocus, activeDist, synced, selectionMode)
+            }
             if (holder.appliedBlurIndex != blurIdx) {
                 holder.appliedBlurIndex = blurIdx
                 row.setRenderEffect(BLUR_POOL[blurIdx])
@@ -1460,7 +1527,7 @@ class LyricsRecyclerAdapter(
         internal const val SCROLL_DURATION_MS = SpringAnimatorHelper.LYRIC_SCROLL_DURATION_MS
         internal const val SCALE_ANIM_MS = SpringAnimatorHelper.LYRIC_SCALE_DURATION_MS
 
-        private const val SIZE_PRIMARY_SP = 21f
+        private const val SIZE_PRIMARY_SP = 23.5f
         private const val SIZE_ROMANIZED_SP = 14.5f
         private const val SIZE_TRANSLATION_SP = 14f
 

@@ -99,6 +99,8 @@ class InteractiveGlassScrubView(
             val cornerRadius: Float
         )
 
+        fun computeFullPillRadius(heightPx: Float): Float = heightPx.coerceAtLeast(0f) * 0.5f
+
         fun computeCapsuleRect(
             centerX: Float,
             capsuleWidth: Float,
@@ -485,8 +487,21 @@ class InteractiveGlassScrubView(
         invalidate()
     }
 
+    private fun syncPillCornerRadii(viewHeight: Int) {
+        if (viewHeight <= 0) return
+        containerGlass.setCornerRadius(PartialMaskClipMath.computeFullPillRadius(viewHeight.toFloat()))
+        val lensH = (viewHeight - verticalPaddingPx * 2).coerceAtLeast(8)
+        indicatorGlass.setCornerRadius(PartialMaskClipMath.computeFullPillRadius(lensH.toFloat()))
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        syncPillCornerRadii(h)
+    }
+
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
+        syncPillCornerRadii(height)
         val count = slotsRow.childCount
         if (count <= 0) return
         if (slotCenters.size != count) {
@@ -523,13 +538,14 @@ class InteractiveGlassScrubView(
             val t = cy - halfH
             val r = capsuleCenterX + halfW
             val b = cy + halfH
+            val pillRadius = minOf(r - l, b - t) * 0.5f
             indicatorBounds.set(l.roundToInt(), t.roundToInt(), r.roundToInt(), b.roundToInt())
+            indicatorGlass.setCornerRadius(pillRadius)
             indicatorGlass.bounds = indicatorBounds
             indicatorGlass.draw(canvas)
 
             if (hasDualMaskLayers) {
                 lensClipRect.set(l, t, r, b)
-                val pillRadius = minOf(r - l, b - t) * 0.5f
                 lensClipPath.rewind()
                 lensClipPath.addRoundRect(lensClipRect, pillRadius, pillRadius, Path.Direction.CW)
             }

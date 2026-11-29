@@ -624,12 +624,13 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
             val statusTop = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
             val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             lastSysInsetLeft = sysBars.left
             lastSysInsetRight = sysBars.right
             lastNavInsetBottom = navBars.bottom
             libraryView.setPadding(sysBars.left, 0, sysBars.right, 0)
-            libraryView.applySystemInsets(statusTop, navBars.bottom)
+            libraryView.applySystemInsets(statusTop, navBars.bottom, imeBottom)
             nowPlayingView.setPadding(sysBars.left, 0, sysBars.right, 0)
             nowPlayingView.applySystemInsets(statusTop, navBars.bottom)
             audioLabSheet?.let {
@@ -965,6 +966,8 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         if (isNowPlayingVisible) {
             if (nowPlayingView.isModalOpen()) {
                 nowPlayingView.closeModal()
+            } else if (nowPlayingView.isLyricsFullscreen()) {
+                nowPlayingView.exitLyricsFullscreen(animate = true)
             } else if (nowPlayingView.isZenMode()) {
                 nowPlayingView.exitZenMode()
             } else {
@@ -1298,7 +1301,7 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         )
     }
 
-    // --- Background Processing (64x64 Micro-Cover Palette Extraction + LRC + Waveform) ---
+    // --- Background Processing (64x64 Micro-Cover Palette & Vibrant Backdrop + LRC) ---
 
     private fun processTrackArtworkAndLyricsAsync(track: Track?) {
         if (track == null || track.path.isBlank()) {
@@ -1307,10 +1310,10 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             applyPaletteAndBackdrop(
                 CoverPaletteExtractor.defaultPalette(),
                 null,
-                NowPlayingView.AmbientMeshMath.defaultMeshPalette()
+                NowPlayingView.AmbientMeshMath.defaultMeshPalette(),
+                backdropMicro = null
             )
             nowPlayingView.setLyrics(LrcParser.parse(""))
-            nowPlayingView.setWaveform(null)
             return
         }
 
@@ -1324,26 +1327,25 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             val file = File(trackPath)
             val embedded = runCatching { BinaryTagReader.readEmbedded(file) }.getOrNull()
             val parsedLyrics = LrcParser.loadTrackLyrics(file, getInternalLyricsDir())
-            val waveform = WaveformPillSeekBarView.extractWaveformBars(
-                file,
-                track.contentUri.ifBlank { trackPath }
-            )
             val artBytes = embedded?.artworkBytes ?: file.parentFile?.let { BinaryTagReader.readArtworkSidecar(it) }
 
             val microBitmap = StackBlur.decodeMicroCover(artBytes, targetSize = 64)
             val palette: CoverPalette
             val meshPalette: NowPlayingView.AmbientMeshMath.MeshPalette
+            val backdropMicro: Bitmap?
             if (microBitmap != null) {
                 palette = CoverPaletteExtractor.extract(microBitmap)
                 val microPixels = IntArray(microBitmap.width * microBitmap.height)
                 microBitmap.getPixels(microPixels, 0, microBitmap.width, 0, 0, microBitmap.width, microBitmap.height)
                 meshPalette = NowPlayingView.AmbientMeshMath.extractMeshPaletteFromPixels(microPixels)
+                backdropMicro = StackBlur.createVibrantMicroBackdrop(microBitmap, vibranceFactor = 1.6f, radius = 10)
                 if (!microBitmap.isRecycled) {
                     microBitmap.recycle()
                 }
             } else {
                 palette = CoverPaletteExtractor.defaultPalette()
                 meshPalette = NowPlayingView.AmbientMeshMath.defaultMeshPalette()
+                backdropMicro = null
             }
             val displayCover = if (artBytes != null) {
                 StackBlur.decodeMicroCover(artBytes, targetSize = 512)
@@ -1354,13 +1356,13 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
             runOnUiThread {
                 if (isDestroyed || artworkToken.get() != token) {
                     displayCover?.recycle()
+                    backdropMicro?.recycle()
                     return@runOnUiThread
                 }
                 lastLoadedTrackPath = trackPath
                 lastDisplayCover = displayCover
                 nowPlayingView.setLyrics(parsedLyrics)
-                nowPlayingView.setWaveform(waveform)
-                applyPaletteAndBackdrop(palette, displayCover, meshPalette)
+                applyPaletteAndBackdrop(palette, displayCover, meshPalette, backdropMicro)
                 libraryView.updateMiniPlayer(track, audioEngine?.isPlaying() == true, displayCover)
             }
         }
@@ -1369,7 +1371,8 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
     private fun applyPaletteAndBackdrop(
         palette: CoverPalette,
         displayCover: Bitmap?,
-        meshPalette: NowPlayingView.AmbientMeshMath.MeshPalette = NowPlayingView.AmbientMeshMath.fromCoverPalette(palette)
+        meshPalette: NowPlayingView.AmbientMeshMath.MeshPalette = NowPlayingView.AmbientMeshMath.fromCoverPalette(palette),
+        backdropMicro: Bitmap? = null
     ) {
         val previousBackdropColor = currentPalette.deepBackdrop
         currentPalette = palette
@@ -1380,6 +1383,7 @@ class MainActivity : Activity(), AudioEngine.Listener, LibraryView.Callbacks, Pl
         }
         nowPlayingView.setPalette(palette)
         nowPlayingView.setAmbientMeshPalette(meshPalette)
+        nowPlayingView.setBackdropMicroTexture(backdropMicro)
         nowPlayingView.setCoverArtwork(displayCover)
         libraryView.setPalette(palette)
         audioLabSheet?.setPalette(palette)

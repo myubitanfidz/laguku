@@ -133,4 +133,8 @@
     <string name="vocal_tempo_fmt">%1$s×</string>
     <string name="ab_loop_title">A-B Loop</string>
     <string name="playback_speed_label">Kecepatan Pemutaran</string>
+    <string name="menu_lyric_tuner">Pengaturan &amp; Offset Lirik</string>
+    <string name="menu_search_online_lyrics">Cari Lirik Online</string>
+    <string name="menu_tap_to_sync">Tap-to-Sync Lirik</string>
+    <string name="cd_lyrics_fullscreen_grabber">Tarik untuk lirik layar penuh</string>
 </resources>

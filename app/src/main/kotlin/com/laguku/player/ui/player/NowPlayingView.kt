@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Matrix
@@ -13,6 +14,7 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
 import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -36,6 +38,7 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -351,6 +354,134 @@ class NowPlayingView(
         }
     }
 
+    /**
+     * Pure JVM-testable 2-layer seamless grabber controller for 1:1 pull-down fullscreen lyrics.
+     */
+    class LyricsFullscreenGrabberController {
+        data class ReleaseDecision(
+            val targetFullscreen: Boolean,
+            val wasTap: Boolean,
+            val velocityProgressPerSec: Float
+        )
+
+        var isFullscreen: Boolean = false
+            private set
+        var isTouched: Boolean = false
+            private set
+        var progress: Float = 0f
+            private set
+
+        private var downRawY: Float = 0f
+        private var lastRawY: Float = 0f
+        private var lastMoveTimeMs: Long = 0L
+        private var velocityPxPerMs: Float = 0f
+        private var startProgress: Float = 0f
+        private var hasDragged: Boolean = false
+
+        fun onTouchDown(rawY: Float, nowMs: Long) {
+            isTouched = true
+            hasDragged = false
+            downRawY = rawY
+            lastRawY = rawY
+            lastMoveTimeMs = nowMs
+            velocityPxPerMs = 0f
+            startProgress = progress
+        }
+
+        fun onTouchMove(
+            rawY: Float,
+            nowMs: Long,
+            travelDistancePx: Float,
+            touchSlopPx: Float
+        ): Float {
+            if (!isTouched) return progress
+            val dy = rawY - downRawY
+            if (!hasDragged && abs(dy) > touchSlopPx * 0.4f) {
+                hasDragged = true
+            }
+            val dtMs = (nowMs - lastMoveTimeMs).coerceAtLeast(1L).toFloat()
+            val instV = (rawY - lastRawY) / dtMs
+            velocityPxPerMs = velocityPxPerMs * 0.35f + instV * 0.65f
+            lastRawY = rawY
+            lastMoveTimeMs = nowMs
+            if (hasDragged) {
+                val safeTravel = travelDistancePx.coerceAtLeast(1f)
+                progress = (startProgress + dy / safeTravel).coerceIn(0f, 1f)
+            }
+            return progress
+        }
+
+        fun onTouchRelease(
+            rawY: Float,
+            isCancel: Boolean,
+            travelDistancePx: Float
+        ): ReleaseDecision {
+            val wasDrag = hasDragged
+            val safeTravel = travelDistancePx.coerceAtLeast(1f)
+            val vPxPerMs = velocityPxPerMs
+            isTouched = false
+            hasDragged = false
+            velocityPxPerMs = 0f
+
+            if (isCancel) {
+                return ReleaseDecision(
+                    targetFullscreen = isFullscreen,
+                    wasTap = false,
+                    velocityProgressPerSec = 0f
+                )
+            }
+            if (!wasDrag) {
+                val nextFullscreen = if (isFullscreen) false else false
+                val wasTap = isFullscreen
+                if (wasTap) {
+                    isFullscreen = false
+                }
+                return ReleaseDecision(
+                    targetFullscreen = nextFullscreen,
+                    wasTap = wasTap,
+                    velocityProgressPerSec = 0f
+                )
+            }
+
+            val target = when {
+                vPxPerMs > FLICK_VELOCITY_PX_PER_MS -> true
+                vPxPerMs < -FLICK_VELOCITY_PX_PER_MS -> false
+                isFullscreen -> progress > (1f - COMMIT_DISTANCE_FRACTION)
+                else -> progress >= COMMIT_DISTANCE_FRACTION
+            }
+            isFullscreen = target
+            val velProgressPerSec = ((vPxPerMs * 1000f) / safeTravel).coerceIn(-6f, 6f)
+            return ReleaseDecision(
+                targetFullscreen = target,
+                wasTap = false,
+                velocityProgressPerSec = velProgressPerSec
+            )
+        }
+
+        fun setFullscreen(fullscreen: Boolean) {
+            isFullscreen = fullscreen
+            progress = if (fullscreen) 1f else 0f
+        }
+
+        fun setProgressDirect(value: Float) {
+            progress = value.coerceIn(0f, 1f)
+        }
+
+        fun currentGlassAlpha(): Float = if (isTouched) ACTIVE_GLASS_ALPHA else IDLE_GLASS_ALPHA
+
+        fun currentBarColor(): Int = if (isTouched) ACTIVE_BAR_COLOR else IDLE_BAR_COLOR
+
+        companion object {
+            const val IDLE_GLASS_ALPHA = 0f
+            const val ACTIVE_GLASS_ALPHA = 1f
+            const val IDLE_BAR_COLOR = 0x1AFFFFFF
+            const val ACTIVE_BAR_COLOR = 0xCCFFFFFF.toInt()
+            const val MIN_TOUCH_HEIGHT_DP = 44f
+            const val COMMIT_DISTANCE_FRACTION = 0.32f
+            const val FLICK_VELOCITY_PX_PER_MS = 0.11f
+        }
+    }
+
     class ManualScrollPauseController(
         val resumeDelayMs: Long = LyricMotionSpec.MANUAL_SCROLL_PAUSE_MS
     ) {
@@ -626,9 +757,9 @@ class NowPlayingView(
     }
 
     object LyricsHeaderLayoutMath {
-        const val HEADER_TOP_GAP_DP = 14f
+        const val HEADER_TOP_GAP_DP = 8f
         const val MINI_COVER_SIZE_DP = LyricsMorphSpec.MINI_COVER_SIZE_DP
-        const val LIST_TOP_GAP_DP = 14f
+        const val LIST_TOP_GAP_DP = 10f
         const val MINI_COVER_META_GAP_DP = 12f
 
         data class LyricsHeaderGeometry(
@@ -1184,14 +1315,14 @@ class NowPlayingView(
     private val hitTestLoc = IntArray(2)
 
     private val ambientMeshView = AmbientMeshBackdropView(context)
-    private val contentColumn = LinearLayout(context)
+    private val contentColumn = FrameLayout(context)
 
-    // Top 50% Display-Only Area (+ top-right utility trigger)
+    // Top 50% Display-Only Area (+ top-right utility trigger & passive popover info block)
     private val topDisplayZone = LinearLayout(context)
     private val topHeaderFrame = FrameLayout(context)
     private val collapseBtn = ImageButton(context)
     private val collapseBtnGlass = LiquidGlassDrawable(context, 22f, rimWidthDp = MetadataGlassSpec.RIM_WIDTH_DP)
-    private val passiveHeader = LinearLayout(context)
+    private val popoverTrackInfoBlock = LinearLayout(context)
     private val albumTitleView = TextView(context)
     private val qualityBadgeRow = LinearLayout(context)
     private val losslessDotView = View(context)
@@ -1200,7 +1331,6 @@ class NowPlayingView(
         setColor(0xFF30D158.toInt())
     }
     private val qualityBadgeView = TextView(context)
-    private val qualityBadgeGlass = LiquidGlassDrawable(context, 14f, rimWidthDp = MetadataGlassSpec.RIM_WIDTH_DP)
     private val routeBadgeView = TextView(context)
 
     private val stageFrame = FrameLayout(context)
@@ -1215,6 +1345,11 @@ class NowPlayingView(
 
     private val lyricsContainer = FrameLayout(context)
     private val lyricsRecycler = LyricsMaskRecyclerView(context)
+    private val bottomLyricOverlay = LinearLayout(context)
+    private val lyricsGrabberController = LyricsFullscreenGrabberController()
+    private val lyricsGrabberView = LyricsFullscreenGrabberView(context)
+    private var lyricsFullscreenProgress: Float = 0f
+    private var lastDockControlsHeightPx: Int = 0
     private val lyricsEmptyContainer = LinearLayout(context)
     private val lyricsEmptyView = TextView(context)
     private val lyricsFetchStatusView = TextView(context)
@@ -1225,9 +1360,7 @@ class NowPlayingView(
     private val returnToActivePill = TextView(context)
     private val returnPillGlass = LiquidGlassDrawable(context, 20f)
 
-    // Collapsible Lyric Tuner (compact glass icon button -> spring-expanded offset + anchor panel)
-    private val lyricTunerToggleBtn = ImageButton(context)
-    private val lyricTunerToggleGlass = LiquidGlassDrawable(context, 24f)
+    // Collapsible Lyric Tuner (accessed via top-right ••• menu -> spring-expanded offset + anchor panel)
     private val lyricTunerPanel = LinearLayout(context)
     private val lyricTunerPanelGlass = LiquidGlassDrawable(context, 18f)
     private val lyricSourceBadgeTv = TextView(context)
@@ -1256,6 +1389,7 @@ class NowPlayingView(
 
     // Bottom 50% Control Dock
     private val bottomControlDock = LinearLayout(context)
+    private val collapsibleDockControls = LinearLayout(context)
 
     // Dock Row 1: Track info + Favorit + Antrean (zero dark box behind metadata)
     private val dockTrackRow = LinearLayout(context)
@@ -1278,13 +1412,11 @@ class NowPlayingView(
     private val nextButton = ImageButton(context)
     private val repeatButton = ImageButton(context)
 
-    // Dock Row 4: Interactive 3-Mode Scrub Pill (Sampul / Disk / Lirik) + Audio Lab Button
+    // Dock Row 4: Full-width Interactive 3-Mode Scrub Pill (Sampul / Disk / Lirik)
     private val bottomModeRow = LinearLayout(context)
-    private val modeScrubPill = InteractiveGlassScrubView(context, 20f)
+    private val modeScrubPill = InteractiveGlassScrubView(context, 24f)
     private val modeSlotViews = ArrayList<ModeSlotView>(3)
     private val accentModeSlotViews = ArrayList<ModeSlotView>(3)
-    private val audioLabBtn = ImageButton(context)
-    private val audioLabBtnGlass = LiquidGlassDrawable(context, 24f, rimWidthDp = MetadataGlassSpec.RIM_WIDTH_DP)
 
     // Top-Right Utility Trigger + Origin-Aware Inline Popover
     private val utilityTrigger = FrameLayout(context)
@@ -1298,6 +1430,7 @@ class NowPlayingView(
     private val utilityPopoverContent = LinearLayout(context)
     private val utilityPopoverGlass = LiquidGlassDrawable(context, 20f, rimWidthDp = MetadataGlassSpec.RIM_WIDTH_DP)
     private var popoverLabStatusTv: TextView? = null
+    private var popoverLyricOffsetStatusTv: TextView? = null
     private var popoverTimerStatusTv: TextView? = null
     private var popoverAmoledStatusTv: TextView? = null
     private var popoverAbSetATv: TextView? = null
@@ -1374,12 +1507,19 @@ class NowPlayingView(
         }
     }
 
-    fun getAudioLabAnchorView(): View = audioLabBtn
+    fun getAudioLabAnchorView(): View = utilityTrigger
 
     fun getTapToSyncAnchorView(): View = when {
         lyricTunerPanel.visibility == View.VISIBLE -> lyricTunerPanel
-        lyricTunerToggleBtn.visibility == View.VISIBLE -> lyricTunerToggleBtn
-        else -> tapToSyncEmptyBtn
+        lyricsEmptyContainer.visibility == View.VISIBLE -> tapToSyncEmptyBtn
+        else -> utilityTrigger
+    }
+
+    fun isLyricsFullscreen(): Boolean = lyricsGrabberController.isFullscreen
+
+    fun exitLyricsFullscreen(animate: Boolean = true) {
+        if (!lyricsGrabberController.isFullscreen && lyricsFullscreenProgress <= 0.001f) return
+        setLyricsFullscreenState(fullscreen = false, animate = animate)
     }
 
     fun setHostActive(active: Boolean) {
@@ -1391,6 +1531,7 @@ class NowPlayingView(
             modeScrubPill.cancelActiveInteractions()
             seekWaveformView.cancelActiveAnimations()
             SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
+            SpringAnimatorHelper.cancelSpring(this, CHANNEL_LYRICS_FULLSCREEN)
             SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
             utilityTrigger.alpha = 1f
             utilityTriggerIcon.alpha = 1f
@@ -1423,6 +1564,10 @@ class NowPlayingView(
         ambientMeshView.setMeshPalette(meshPalette)
     }
 
+    fun setBackdropMicroTexture(bitmap: Bitmap?) {
+        ambientMeshView.setMicroTexture(bitmap)
+    }
+
     private fun readAnimatorDurationScale(): Float {
         return runCatching {
             Settings.Global.getFloat(
@@ -1444,6 +1589,9 @@ class NowPlayingView(
             animatorDurationScale = durationScale
         )
         ambientMeshView.setAnimationActive(meshActive)
+        vinylDiscView.setModeActive(
+            playerVisible && (displayMode == DisplayMode.VINYL_DISC || modeProgress in 0.35f..1.65f)
+        )
 
         if (::lyricsAdapter.isInitialized) {
             lyricsAdapter.setHostActive(hostActive && attached && durationScale > 0f)
@@ -1560,15 +1708,13 @@ class NowPlayingView(
         ambientMeshView.setAmoledProgress(amoledProgress)
         coverAuraView.setAmoledProgress(amoledProgress)
         collapseBtnGlass.setAmoledProgress(amoledProgress)
-        qualityBadgeGlass.setAmoledProgress(amoledProgress)
         returnPillGlass.setAmoledProgress(amoledProgress)
-        lyricTunerToggleGlass.setAmoledProgress(amoledProgress)
         lyricTunerPanelGlass.setAmoledProgress(amoledProgress)
         searchOnlineGlass.setAmoledProgress(amoledProgress)
         tapToSyncEmptyGlass.setAmoledProgress(amoledProgress)
         lyricQuoteGlass.setAmoledProgress(amoledProgress)
         playPauseGlass.setAmoledProgress(amoledProgress)
-        audioLabBtnGlass.setAmoledProgress(amoledProgress)
+        lyricsGrabberView.setAmoledProgress(amoledProgress)
         utilityTriggerGlass.setAmoledProgress(amoledProgress)
         utilityPopoverGlass.setAmoledProgress(amoledProgress)
         modalCardGlass.setAmoledProgress(amoledProgress)
@@ -1592,15 +1738,13 @@ class NowPlayingView(
 
     fun setGlassTransparency(level: Float) {
         collapseBtnGlass.setContinuousTransparency(level)
-        qualityBadgeGlass.setContinuousTransparency(level)
         returnPillGlass.setContinuousTransparency(level)
-        lyricTunerToggleGlass.setContinuousTransparency(level)
         lyricTunerPanelGlass.setContinuousTransparency(level)
         searchOnlineGlass.setContinuousTransparency(level)
         tapToSyncEmptyGlass.setContinuousTransparency(level)
         lyricQuoteGlass.setContinuousTransparency(level)
         playPauseGlass.setContinuousTransparency(level)
-        audioLabBtnGlass.setContinuousTransparency(level)
+        lyricsGrabberView.setGlassTransparency(level)
         utilityTriggerGlass.setContinuousTransparency(level)
         utilityPopoverGlass.setContinuousTransparency(level)
         modalCardGlass.setContinuousTransparency(level)
@@ -1609,15 +1753,13 @@ class NowPlayingView(
 
     fun setAccessibilityFlags(flags: LiquidGlassDrawable.AccessibilityFlags) {
         collapseBtnGlass.setAccessibilityFlags(flags)
-        qualityBadgeGlass.setAccessibilityFlags(flags)
         returnPillGlass.setAccessibilityFlags(flags)
-        lyricTunerToggleGlass.setAccessibilityFlags(flags)
         lyricTunerPanelGlass.setAccessibilityFlags(flags)
         searchOnlineGlass.setAccessibilityFlags(flags)
         tapToSyncEmptyGlass.setAccessibilityFlags(flags)
         lyricQuoteGlass.setAccessibilityFlags(flags)
         playPauseGlass.setAccessibilityFlags(flags)
-        audioLabBtnGlass.setAccessibilityFlags(flags)
+        lyricsGrabberView.setAccessibilityFlags(flags)
         utilityTriggerGlass.setAccessibilityFlags(flags)
         utilityPopoverGlass.setAccessibilityFlags(flags)
         modalCardGlass.setAccessibilityFlags(flags)
@@ -1714,6 +1856,7 @@ class NowPlayingView(
             trackArtistView.text = context.getString(R.string.unknown_artist)
             currentQualityInfo = AudioQualityInfo()
             currentAuditStatus = LosslessAuditStatus.NOT_APPLICABLE
+            qualityBadgeRow.visibility = View.GONE
             qualityBadgeView.visibility = View.GONE
             seekWaveformView.setChapters(emptyList())
             seekWaveformView.setWaveform(null)
@@ -1843,14 +1986,22 @@ class NowPlayingView(
             return
         }
         val suffix = when (currentAuditStatus) {
-            LosslessAuditStatus.GENUINE_LOSSLESS -> " \u2022 Asli"
-            LosslessAuditStatus.SUSPECTED_UPSCALE -> " \u2022 Upscale?"
+            LosslessAuditStatus.GENUINE_LOSSLESS -> " \u00B7 Asli"
+            LosslessAuditStatus.SUSPECTED_UPSCALE -> " \u00B7 Upscale?"
             else -> ""
         }
-        losslessDotView.visibility = if (currentAuditStatus == LosslessAuditStatus.GENUINE_LOSSLESS) {
-            View.VISIBLE
-        } else {
-            View.GONE
+        when (currentAuditStatus) {
+            LosslessAuditStatus.GENUINE_LOSSLESS -> {
+                losslessDotBg.setColor(0xFF30D158.toInt())
+                losslessDotView.visibility = View.VISIBLE
+            }
+            LosslessAuditStatus.SUSPECTED_UPSCALE -> {
+                losslessDotBg.setColor(0xFFFFD60A.toInt())
+                losslessDotView.visibility = View.VISIBLE
+            }
+            else -> {
+                losslessDotView.visibility = View.GONE
+            }
         }
         qualityBadgeView.text = base + suffix
         qualityBadgeRow.visibility = View.VISIBLE
@@ -1888,6 +2039,7 @@ class NowPlayingView(
         lyricsAdapter.setHostActive(false)
         lyricsAdapter.cancelScrollAnimation(lyricsRecycler)
         SpringAnimatorHelper.cancelSpring(this, CHANNEL_MODE_MORPH)
+        SpringAnimatorHelper.cancelSpring(this, CHANNEL_LYRICS_FULLSCREEN)
         SpringAnimatorHelper.cancelSpring(this, CHANNEL_AMOLED)
         SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
         utilityTrigger.alpha = 1f
@@ -1905,7 +2057,6 @@ class NowPlayingView(
     private fun buildUi() {
         addView(ambientMeshView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-        contentColumn.orientation = LinearLayout.VERTICAL
         contentColumn.clipChildren = false
         contentColumn.clipToPadding = false
         contentColumn.setPadding(dp(20), dp(12), dp(20), dp(16))
@@ -1914,14 +2065,46 @@ class NowPlayingView(
         buildTopDisplayZone()
         contentColumn.addView(
             topDisplayZone,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         )
 
         buildBottomControlDock()
         contentColumn.addView(
             bottomControlDock,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
         )
+
+        lyricsGrabberView.apply {
+            visibility = View.GONE
+            alpha = 0f
+            contentDescription = context.getString(R.string.cd_lyrics_fullscreen_grabber)
+        }
+        contentColumn.addView(
+            lyricsGrabberView,
+            LayoutParams(LayoutParams.MATCH_PARENT, dp(44), Gravity.BOTTOM)
+        )
+
+        bottomControlDock.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val dockH = bottomControlDock.height
+            val controlsH = collapsibleDockControls.height
+            if (dockH > 0) {
+                val stageBottomMargin = dockH + dp(10)
+                val coverLp = coverContainer.layoutParams as? LayoutParams
+                if (coverLp != null && coverLp.bottomMargin != stageBottomMargin) {
+                    coverLp.bottomMargin = stageBottomMargin
+                    coverContainer.layoutParams = coverLp
+                }
+                val vinylLp = vinylDiscView.layoutParams as? LayoutParams
+                if (vinylLp != null && vinylLp.bottomMargin != stageBottomMargin) {
+                    vinylLp.bottomMargin = stageBottomMargin
+                    vinylDiscView.layoutParams = vinylLp
+                }
+            }
+            if (controlsH > 0 && controlsH != lastDockControlsHeightPx) {
+                lastDockControlsHeightPx = controlsH
+                applyLyricsFullscreenProgress(lyricsFullscreenProgress)
+            }
+        }
 
         buildUtilityPopoverOverlay()
         buildModalOverlay()
@@ -1939,28 +2122,30 @@ class NowPlayingView(
             clipToPadding = false
         }
 
-        passiveHeader.apply {
+        // Passive 3-line track info block hosted at the top of the ••• utility popover
+        popoverTrackInfoBlock.apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(54), dp(2), dp(54), dp(6))
+            gravity = Gravity.START
+            background = null
+            setPadding(dp(6), dp(2), dp(6), dp(10))
         }
         albumTitleView.apply {
-            setTextColor(0xE6FFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(0xF2FFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            gravity = Gravity.CENTER
+            gravity = Gravity.START
         }
         qualityBadgeView.apply {
             setTextColor(0xCCFFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             fontFeatureSettings = "tnum"
-            background = qualityBadgeGlass
-            setPadding(dp(12), dp(4), dp(12), dp(4))
+            background = null
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.START
         }
         losslessDotView.apply {
             background = losslessDotBg
@@ -1975,27 +2160,30 @@ class NowPlayingView(
                     marginEnd = dp(6)
                 }
             )
-            addView(qualityBadgeView, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            addView(qualityBadgeView, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         }
         routeBadgeView.apply {
             setTextColor(0x99FFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            gravity = Gravity.CENTER
+            gravity = Gravity.START
             visibility = View.GONE
         }
-        passiveHeader.addView(albumTitleView, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        passiveHeader.addView(
+        popoverTrackInfoBlock.addView(
+            albumTitleView,
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        )
+        popoverTrackInfoBlock.addView(
             qualityBadgeRow,
-            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(4)
             }
         )
-        passiveHeader.addView(
+        popoverTrackInfoBlock.addView(
             routeBadgeView,
-            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(2)
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(3)
             }
         )
 
@@ -2052,10 +2240,6 @@ class NowPlayingView(
         )
 
         topHeaderFrame.addView(
-            passiveHeader,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)
-        )
-        topHeaderFrame.addView(
             collapseBtn,
             LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.START)
         )
@@ -2063,7 +2247,7 @@ class NowPlayingView(
             utilityTrigger,
             LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.END)
         )
-        topDisplayZone.addView(topHeaderFrame, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        topDisplayZone.addView(topHeaderFrame, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(44)))
 
         buildCenterStage()
         topDisplayZone.addView(
@@ -2233,11 +2417,12 @@ class NowPlayingView(
             MotionEvent.ACTION_DOWN -> {
                 val rawX = ev.rawX
                 val rawY = ev.rawY
-                // Never hijack bottom dock (seekbar, play loupe, scrub pill), top-right utility trigger, or lyric tuner
-                if (isPointInsideView(bottomControlDock, rawX, rawY) ||
+                // Never hijack bottom dock (seekbar, play loupe, scrub pill), grabber, top-right utility trigger, or lyric tuner
+                if (isPointInsideView(collapsibleDockControls, rawX, rawY) ||
+                    (displayMode != DisplayMode.LYRICS_FOCUS && isPointInsideView(dockTrackRow, rawX, rawY)) ||
+                    isPointInsideView(lyricsGrabberView, rawX, rawY) ||
                     isPointInsideView(utilityTrigger, rawX, rawY) ||
-                    isPointInsideView(lyricTunerPanel, rawX, rawY) ||
-                    isPointInsideView(lyricTunerToggleBtn, rawX, rawY)
+                    isPointInsideView(lyricTunerPanel, rawX, rawY)
                 ) {
                     modeSlideController.reset()
                     return false
@@ -2499,6 +2684,7 @@ class NowPlayingView(
                         hasLines = lyricsAdapter.itemCount > 0
                     )
                     recycler.setEdgeDissolutionStrengths(topAlpha, bottomAlpha)
+                    lyricsAdapter.refreshVisibleBlurEffects(recycler)
                     if (pendingInitialLyricSnap && lyricsAdapter.getLines().isNotEmpty()) {
                         pendingInitialLyricSnap = false
                         rv.post {
@@ -2517,6 +2703,7 @@ class NowPlayingView(
                         hasLines = lyricsAdapter.itemCount > 0
                     )
                     (recyclerView as? LyricsMaskRecyclerView)?.setEdgeDissolutionStrengths(topAlpha, bottomAlpha)
+                    lyricsAdapter.refreshVisibleBlurEffects(recyclerView)
                 }
 
                 override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
@@ -2626,23 +2813,6 @@ class NowPlayingView(
             visibility = View.GONE
             LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
             setOnClickListener { resumeLyricsAutoScroll(scrollNow = true) }
-        }
-
-        // Compact Lyric Tuner Toggle Icon Button (collapsed state)
-        lyricTunerToggleBtn.apply {
-            setImageResource(R.drawable.ic_tune)
-            imageTintList = ColorStateList.valueOf(0xE6FFFFFF.toInt())
-            background = lyricTunerToggleGlass
-            contentDescription = context.getString(R.string.cd_lyric_tuner)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(13), dp(13), dp(13), dp(13))
-            elevation = 6f * density
-            visibility = View.GONE
-            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT)
-            setOnClickListener {
-                lyricTunerState.expand()
-                updateLyricTunerVisibility(animate = true)
-            }
         }
 
         // Expandable Lyric Tuner Panel (2 neat rows: Offset+Source, Anchor+Ubah+Simpan)
@@ -2781,7 +2951,7 @@ class NowPlayingView(
         lyricQuoteBar.addView(shareQuoteBtn)
         lyricQuoteBar.addView(cancelQuoteBtn)
 
-        val bottomLyricOverlay = LinearLayout(context).apply {
+        bottomLyricOverlay.apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
         }
@@ -2804,13 +2974,6 @@ class NowPlayingView(
             bottomLyricOverlay,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 marginStart = dp(4)
-                marginEnd = dp(4)
-                bottomMargin = dp(6)
-            }
-        )
-        lyricsContainer.addView(
-            lyricTunerToggleBtn,
-            LayoutParams(dp(48), dp(48), Gravity.BOTTOM or Gravity.END).apply {
                 marginEnd = dp(4)
                 bottomMargin = dp(6)
             }
@@ -2874,12 +3037,9 @@ class NowPlayingView(
         if (!hasLines || zenModeActive) {
             if (animate) {
                 SpringAnimatorHelper.springDismiss(lyricTunerPanel, toTranslationY = dp(10).toFloat(), toScale = 0.94f)
-                SpringAnimatorHelper.springDismiss(lyricTunerToggleBtn, toScale = 0.90f)
             } else {
                 SpringAnimatorHelper.cancelSpring(lyricTunerPanel)
-                SpringAnimatorHelper.cancelSpring(lyricTunerToggleBtn)
                 lyricTunerPanel.visibility = View.GONE
-                lyricTunerToggleBtn.visibility = View.GONE
             }
             return
         }
@@ -2896,10 +3056,12 @@ class NowPlayingView(
 
         if (lyricTunerState.isExpanded) {
             if (animate) {
-                SpringAnimatorHelper.springDismiss(lyricTunerToggleBtn, toScale = 0.88f)
-                SpringAnimatorHelper.springMorphReveal(lyricTunerPanel, lyricTunerToggleBtn, lyricsContainer)
+                SpringAnimatorHelper.springReveal(
+                    lyricTunerPanel,
+                    fromTranslationY = dp(10).toFloat(),
+                    fromScale = 0.94f
+                )
             } else {
-                lyricTunerToggleBtn.visibility = View.GONE
                 lyricTunerPanel.visibility = View.VISIBLE
                 lyricTunerPanel.alpha = 1f
                 lyricTunerPanel.scaleX = 1f
@@ -2908,15 +3070,17 @@ class NowPlayingView(
             }
         } else {
             if (animate) {
-                SpringAnimatorHelper.springMorphDismiss(lyricTunerPanel, lyricTunerToggleBtn, lyricsContainer)
-                SpringAnimatorHelper.springReveal(lyricTunerToggleBtn, fromTranslationY = dp(6).toFloat(), fromScale = 0.90f)
+                SpringAnimatorHelper.springDismiss(
+                    lyricTunerPanel,
+                    toTranslationY = dp(10).toFloat(),
+                    toScale = 0.94f
+                )
             } else {
                 lyricTunerPanel.visibility = View.GONE
-                lyricTunerToggleBtn.visibility = View.VISIBLE
-                lyricTunerToggleBtn.alpha = 1f
-                lyricTunerToggleBtn.scaleX = 1f
-                lyricTunerToggleBtn.scaleY = 1f
-                lyricTunerToggleBtn.translationY = 0f
+                lyricTunerPanel.alpha = 1f
+                lyricTunerPanel.scaleX = 1f
+                lyricTunerPanel.scaleY = 1f
+                lyricTunerPanel.translationY = 0f
             }
         }
     }
@@ -3028,11 +3192,16 @@ class NowPlayingView(
             }
         )
 
-        // Dock 2: WaveformPillSeekBarView
+        // Dock 2: WaveformPillSeekBarView (inside collapsibleDockControls for 1:1 fullscreen lyrics pull-down)
+        collapsibleDockControls.apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
         seekWaveformView.setOnSeekListener { posMs ->
             audioEngine?.seekTo(posMs)
         }
-        bottomControlDock.addView(
+        collapsibleDockControls.addView(
             seekWaveformView,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(10)
@@ -3248,14 +3417,14 @@ class NowPlayingView(
         controlsRow.addView(repeatButton, LinearLayout.LayoutParams(0, dp(52), 1f))
 
         transportHost.addView(controlsRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
-        bottomControlDock.addView(
+        collapsibleDockControls.addView(
             transportHost,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(10)
             }
         )
 
-        // Dock 4: Interactive 3-Mode Glass Scrub Pill (Sampul / Disk / Lirik)
+        // Dock 4: Full-Width Interactive 3-Mode Glass Scrub Pill (Sampul / Disk / Lirik)
         val modes = listOf(
             Triple(DisplayMode.FULL_COVER, R.string.mode_cover_short, R.drawable.ic_music_note),
             Triple(DisplayMode.VINYL_DISC, R.string.mode_disc_short, R.drawable.ic_disc),
@@ -3289,25 +3458,6 @@ class NowPlayingView(
             }
         }
 
-        val labBtnOutline = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                val r = minOf(view.width, view.height) * 0.5f
-                outline.setRoundRect(0, 0, view.width, view.height, r)
-            }
-        }
-        audioLabBtn.apply {
-            setImageResource(R.drawable.ic_equalizer)
-            imageTintList = ColorStateList.valueOf(0xFFFFFFFF.toInt())
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            background = audioLabBtnGlass
-            elevation = 0f
-            outlineProvider = labBtnOutline
-            clipToOutline = true
-            contentDescription = context.getString(R.string.audio_lab_short)
-            setPadding(dp(13), dp(13), dp(13), dp(13))
-            LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT, audioLabBtnGlass)
-            setOnClickListener { onOpenAudioLab?.invoke() }
-        }
         bottomModeRow.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -3316,14 +3466,14 @@ class NowPlayingView(
         }
         bottomModeRow.addView(
             modeScrubPill,
-            LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(10) }
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(48))
         )
-        bottomModeRow.addView(
-            audioLabBtn,
-            LinearLayout.LayoutParams(dp(48), dp(48))
+        collapsibleDockControls.addView(
+            bottomModeRow,
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         )
         bottomControlDock.addView(
-            bottomModeRow,
+            collapsibleDockControls,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         )
     }
@@ -3477,8 +3627,10 @@ class NowPlayingView(
         )
 
         val showCover = state.coverContentAlpha > 0.01f
-        coverContainer.visibility = if (showCover) View.VISIBLE else View.INVISIBLE
+        val showAura = state.coverAuraAlpha > 0.01f
+        coverContainer.visibility = if (showCover || showAura) View.VISIBLE else View.INVISIBLE
         coverContainer.alpha = 1f
+        coverCard.visibility = if (showCover) View.VISIBLE else View.INVISIBLE
         coverCard.alpha = state.coverContentAlpha
         coverCard.scaleX = state.coverScale
         coverCard.scaleY = state.coverScale
@@ -3494,6 +3646,7 @@ class NowPlayingView(
         }
 
         discCenterOverlay.setOverlayAlpha(state.discHoleAlpha * state.coverContentAlpha)
+        coverAuraView.visibility = if (showAura) View.VISIBLE else View.INVISIBLE
         coverAuraView.alpha = state.coverAuraAlpha
 
         val showVinyl = state.vinylLayerAlpha > 0.01f || (p in 0.35f..1.65f)
@@ -3505,19 +3658,17 @@ class NowPlayingView(
             val vinylScale = 0.94f + 0.06f * state.vinylLayerAlpha
             vinylDiscView.scaleX = vinylScale
             vinylDiscView.scaleY = vinylScale
-            vinylDiscView.setPlaying(isPlayingState && p > 0.35f && p < 1.65f)
         } else if (vinylDiscView.visibility != View.GONE) {
             vinylDiscView.visibility = View.GONE
             vinylDiscView.alpha = 0f
         }
+        vinylDiscView.setModeActive(playerVisible && showVinyl)
 
         metadataBlock.translationX = state.metadataTx
         metadataBlock.translationY = state.metadataTy
         metadataBlock.scaleX = state.metadataScale
         metadataBlock.scaleY = state.metadataScale
 
-        // Keep top passive header cleanly visible above the lowered Lyrics mini-header
-        passiveHeader.alpha = 1f
         favoriteButton.alpha = state.favQueueAlpha
         favoriteButton.isEnabled = state.favQueueAlpha > 0.5f
         queueButton.alpha = state.favQueueAlpha
@@ -3528,6 +3679,17 @@ class NowPlayingView(
         lyricsContainer.alpha = state.lyricsAlpha
         lyricsContainer.scaleX = state.lyricsScale
         lyricsContainer.scaleY = state.lyricsScale
+
+        val grabberAlpha = ((p - 1.35f) / 0.65f).coerceIn(0f, 1f)
+        if (grabberAlpha > 0.01f && !zenModeActive) {
+            if (lyricsGrabberView.visibility != View.VISIBLE) {
+                lyricsGrabberView.visibility = View.VISIBLE
+            }
+            lyricsGrabberView.alpha = grabberAlpha
+        } else if (lyricsGrabberView.visibility != View.GONE) {
+            lyricsGrabberView.visibility = View.GONE
+            lyricsGrabberView.alpha = 0f
+        }
 
         if (!modeScrubPill.isActivelyScrubbing()) {
             modeScrubPill.setVisualProgress(p)
@@ -3544,8 +3706,11 @@ class NowPlayingView(
         if (syncScrub) {
             modeScrubPill.setSelectedIndex(mode.ordinal, animate = animate)
         }
-        if (mode != DisplayMode.LYRICS_FOCUS && zenModeActive) {
-            setZenMode(false)
+        if (mode != DisplayMode.LYRICS_FOCUS) {
+            if (zenModeActive) setZenMode(false)
+            if (lyricsGrabberController.isFullscreen || lyricsFullscreenProgress > 0.001f) {
+                setLyricsFullscreenState(fullscreen = false, animate = animate)
+            }
         }
 
         val targetProgress = mode.ordinal.toFloat()
@@ -3569,14 +3734,13 @@ class NowPlayingView(
             )
         }
 
-        vinylDiscView.setPlaying(isPlayingState && mode == DisplayMode.VINYL_DISC)
-
         if (::lyricsAdapter.isInitialized) {
             lyricsAdapter.setLyricsModeActive(mode == DisplayMode.LYRICS_FOCUS)
         }
         if (mode == DisplayMode.LYRICS_FOCUS) {
             lyricTunerState.onEnterLyricsMode()
             updateLyricTunerVisibility(animate = false)
+            applyLyricsFullscreenProgress(lyricsFullscreenProgress)
             if (!manualScrollPaused && lyricsAdapter.getLines().isNotEmpty()) {
                 lyricsRecycler.post {
                     applyLyricsViewportPadding(lyricsRecycler.height)
@@ -3592,6 +3756,58 @@ class NowPlayingView(
         syncAnimationLifecycleGates()
         onVisualizerDemandChanged?.invoke(isVisualizerDemanded())
         updateSecondaryPillStates()
+    }
+
+    private fun resolveGrabberTravelPx(): Float {
+        val h = collapsibleDockControls.height.toFloat()
+        return if (h > 0f) h else dp(180).toFloat()
+    }
+
+    private fun applyLyricsFullscreenProgress(progress: Float) {
+        val p = progress.coerceIn(0f, 1f)
+        lyricsFullscreenProgress = p
+        lyricsGrabberController.setProgressDirect(p)
+        val travelPx = resolveGrabberTravelPx()
+        val dockSlideDownPx = (travelPx + bottomInsetPx + dp(20)) * p
+        collapsibleDockControls.translationY = dockSlideDownPx
+        collapsibleDockControls.alpha = (1f - p * 1.15f).coerceIn(0f, 1f)
+        collapsibleDockControls.visibility = if (p >= 0.995f) View.INVISIBLE else View.VISIBLE
+
+        lyricsGrabberView.translationY = -travelPx * (1f - p)
+
+        val grabberH = (lyricsGrabberView.height.takeIf { it > 0 } ?: dp(44)).toFloat()
+        val dockGapPx = dp(10).toFloat()
+        val bottomClip = ((travelPx * (1f - p)) + grabberH - dockGapPx).coerceAtLeast(0f)
+        lyricsRecycler.setBottomClipOffsetPx(bottomClip)
+        bottomLyricOverlay.translationY = -bottomClip
+    }
+
+    private fun setLyricsFullscreenState(
+        fullscreen: Boolean,
+        animate: Boolean = true,
+        initialVelocity: Float = 0f
+    ) {
+        lyricsGrabberController.setFullscreen(fullscreen)
+        val target = if (fullscreen) 1f else 0f
+        SpringAnimatorHelper.cancelSpring(this, CHANNEL_LYRICS_FULLSCREEN)
+        val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
+        if (!animate || !hostActive || reduced) {
+            applyLyricsFullscreenProgress(target)
+        } else {
+            val snappy = SpringAnimatorHelper.SPRING_SNAPPY
+            SpringAnimatorHelper.animateSpring(
+                key = this,
+                start = lyricsFullscreenProgress,
+                target = target,
+                stiffness = snappy.stiffness,
+                dampingRatio = snappy.dampingRatio,
+                valueThreshold = 0.002f,
+                channel = CHANNEL_LYRICS_FULLSCREEN,
+                initialVelocity = initialVelocity,
+                onUpdate = { p -> applyLyricsFullscreenProgress(p) },
+                onEnd = { applyLyricsFullscreenProgress(target) }
+            )
+        }
     }
 
     private fun toggleCurrentFavorite() {
@@ -3709,12 +3925,9 @@ class NowPlayingView(
         coverAuraView.setAuraColor(newPalette.accentGlow)
         collapseBtnGlass.setPalette(newPalette)
         collapseBtnGlass.setPureLiquidColor(newPalette.vividPrimary)
-        qualityBadgeGlass.setPalette(newPalette)
         vinylDiscView.setPalette(newPalette)
         returnPillGlass.setPalette(newPalette)
         returnPillGlass.setTintProfile(baseFraction = 0.65f, accentFraction = 0.25f, preferAccentGlow = true)
-        lyricTunerToggleGlass.setPalette(newPalette)
-        lyricTunerToggleGlass.setTintProfile(baseFraction = 0.66f, accentFraction = 0.22f, preferAccentGlow = true)
         lyricTunerPanelGlass.setPalette(newPalette)
         lyricTunerPanelGlass.setTintProfile(baseFraction = 0.78f, accentFraction = 0.18f)
         searchOnlineGlass.setPalette(newPalette)
@@ -3725,9 +3938,7 @@ class NowPlayingView(
         lyricQuoteGlass.setTintProfile(baseFraction = 0.72f, accentFraction = 0.35f, preferAccentGlow = true)
         playPauseGlass.setPalette(newPalette)
         modeScrubPill.setPalette(newPalette)
-        audioLabBtnGlass.setPalette(newPalette)
-        audioLabBtnGlass.setPureLiquidColor(newPalette.vividPrimary)
-        audioLabBtnGlass.applyRowTier(LiquidGlassDrawable.SurfaceTier.CHROME)
+        lyricsGrabberView.setPalette(newPalette)
         utilityTriggerGlass.setPalette(newPalette)
         utilityTriggerGlass.setPureLiquidColor(newPalette.vividPrimary)
         utilityPopoverGlass.setPalette(newPalette)
@@ -3790,6 +4001,13 @@ class NowPlayingView(
         }
         popoverTimerChips.clear()
 
+        // 0. Passive track info block (album, lossless quality + auditor dot, output route)
+        utilityPopoverContent.addView(
+            popoverTrackInfoBlock,
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        )
+        utilityPopoverContent.addView(createPopoverHairline())
+
         // 1. Audio Lab row (transparent row inside single glass popover - no glass-on-glass)
         val (labRow, labStatusTv) = createUtilityRow(
             iconRes = R.drawable.ic_equalizer,
@@ -3802,6 +4020,58 @@ class NowPlayingView(
         }
         popoverLabStatusTv = labStatusTv
         utilityPopoverContent.addView(labRow)
+        utilityPopoverContent.addView(createPopoverHairline())
+
+        // 1b. Lyric Settings / Offset + Online Search + Tap-to-Sync (centralized from removed inline buttons)
+        val (lyricTunerRow, lyricOffsetStatusTv) = createUtilityRow(
+            iconRes = R.drawable.ic_tune,
+            label = context.getString(R.string.menu_lyric_tuner),
+            status = "0.0s",
+            active = false
+        ) {
+            closeUtilitiesMenu()
+            if (displayMode != DisplayMode.LYRICS_FOCUS) {
+                setDisplayMode(DisplayMode.LYRICS_FOCUS, animate = true, syncScrub = true)
+            }
+            if (parsedLyrics.lines.isNotEmpty()) {
+                lyricTunerState.toggle()
+                updateLyricTunerVisibility(animate = true)
+            } else {
+                android.widget.Toast.makeText(context, R.string.no_lyrics_available, android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+        popoverLyricOffsetStatusTv = lyricOffsetStatusTv
+        utilityPopoverContent.addView(lyricTunerRow)
+        utilityPopoverContent.addView(createPopoverHairline())
+
+        val (onlineLyricRow, _) = createUtilityRow(
+            iconRes = R.drawable.ic_search,
+            label = context.getString(R.string.menu_search_online_lyrics),
+            status = "",
+            active = false
+        ) {
+            closeUtilitiesMenu()
+            if (displayMode != DisplayMode.LYRICS_FOCUS) {
+                setDisplayMode(DisplayMode.LYRICS_FOCUS, animate = true, syncScrub = true)
+            }
+            val t = audioEngine?.getCurrentTrack() ?: return@createUtilityRow
+            onSearchOnlineLyrics?.invoke(t)
+        }
+        utilityPopoverContent.addView(onlineLyricRow)
+        utilityPopoverContent.addView(createPopoverHairline())
+
+        val (tapSyncRow, _) = createUtilityRow(
+            iconRes = R.drawable.ic_lyrics,
+            label = context.getString(R.string.menu_tap_to_sync),
+            status = "",
+            active = false
+        ) {
+            closeUtilitiesMenu()
+            val t = audioEngine?.getCurrentTrack() ?: return@createUtilityRow
+            val currentText = parsedLyrics.lines.joinToString("\n") { it.text }
+            onOpenTapToSync?.invoke(t, currentText.ifBlank { plainLyricsFallback })
+        }
+        utilityPopoverContent.addView(tapSyncRow)
         utilityPopoverContent.addView(createPopoverHairline())
 
         // 2. Sleep Timer section (status + inline duration chips)
@@ -3978,8 +4248,22 @@ class NowPlayingView(
         }
         utilityPopoverContent.addView(shareRow)
 
+        val popoverScroll = object : ScrollView(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val maxH = (resources.displayMetrics.heightPixels * 0.72f).toInt()
+                val clampedHSpec = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, clampedHSpec)
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(
+                utilityPopoverContent,
+                ViewGroup.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            )
+        }
         utilityPopoverCard.addView(
-            utilityPopoverContent,
+            popoverScroll,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         )
 
@@ -4039,6 +4323,12 @@ class NowPlayingView(
         popoverLabStatusTv?.apply {
             text = context.getString(if (dspActive) R.string.eq_enabled else R.string.eq_disabled)
             setTextColor(if (dspActive) palette.accentGlow else 0xB8FFFFFF.toInt())
+        }
+        popoverLyricOffsetStatusTv?.apply {
+            val sec = userLyricOffsetMs / 1000.0
+            val sign = if (userLyricOffsetMs > 0L) "+" else ""
+            text = String.format(java.util.Locale.US, "%s%.1fs", sign, sec)
+            setTextColor(if (userLyricOffsetMs != 0L) palette.accentGlow else 0xB8FFFFFF.toInt())
         }
 
         val remMs = sleepTimerEndElapsedMs - SystemClock.elapsedRealtime()
@@ -4548,7 +4838,7 @@ class NowPlayingView(
         }
     }
 
-    private class AmbientMeshBackdropView(context: Context) : View(context) {
+    private class AmbientMeshBackdropView(context: Context) : FrameLayout(context) {
         private var meshPalette = AmbientMeshMath.defaultMeshPalette()
         private var veilAlpha: Float = AmbientMeshMath.computeAdaptiveVeilAlpha(
             meshPalette.averageLuminance,
@@ -4558,70 +4848,121 @@ class NowPlayingView(
         )
         private var amoledProgress: Float = 0f
         private var animationActive: Boolean = false
-        private var choreographerRunning: Boolean = false
-        private var phaseRad: Float = 0f
-        private var lastFrameNanos: Long = 0L
-
         private var accentGlowColor: Int = CoverPaletteExtractor.defaultPalette().accentGlow
-        private val basePaint = Paint()
-        private val blobPaints = Array(4) { Paint(Paint.ANTI_ALIAS_FLAG).apply { isDither = true } }
-        private val blobShaders = arrayOfNulls<RadialGradient>(4)
-        private val blobMatrices = Array(4) { Matrix() }
-        private val blobTransformScratch = FloatArray(3)
-        private val veilPaint = Paint().apply { color = 0xFF000000.toInt() }
-        private val amoledPaint = Paint().apply { color = 0xFF000000.toInt() }
+
+        private var primaryAngleDeg: Float = 0f
+        private var secondaryAngleDeg: Float = 180f
+        private var lastFrameNs: Long = 0L
+        private var choreographerRunning: Boolean = false
+
+        private var currentMicroTexture: Bitmap? = null
+        private var fallbackPaletteTexture: Bitmap? = null
+        private val fallbackPixels = IntArray(64 * 64)
+        private val fallbackCanvas = Canvas()
+        private val fallbackBasePaint = Paint()
+        private val fallbackBlobPaints = Array(4) { Paint(Paint.ANTI_ALIAS_FLAG).apply { isDither = true } }
+        private val fallbackBlobShaders = arrayOfNulls<RadialGradient>(4)
+        private val fallbackBlobMatrices = Array(4) { Matrix() }
+        private val fallbackScratch = FloatArray(3)
+
+        private val layerPrimary = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            scaleX = 1.90f
+            scaleY = 1.90f
+            alpha = 1f
+            setLayerType(LAYER_TYPE_HARDWARE, null)
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        private val layerSecondary = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            scaleX = -2.10f
+            scaleY = 2.10f
+            alpha = 0.62f
+            rotation = secondaryAngleDeg
+            setLayerType(LAYER_TYPE_HARDWARE, null)
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        private val scrimOverlayView = ScrimDitherOverlayView(context)
 
         private val frameCallback = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
-                if (!animationActive) {
-                    choreographerRunning = false
-                    lastFrameNanos = 0L
+                if (!shouldRunLoop()) {
+                    stopRotationLoop()
                     return
                 }
-                val dtSec = if (lastFrameNanos == 0L) {
+                val dtSec = if (lastFrameNs == 0L) {
                     1f / 60f
                 } else {
-                    ((frameTimeNanos - lastFrameNanos).coerceIn(1_000_000L, 48_000_000L)) / 1_000_000_000f
+                    ((frameTimeNanos - lastFrameNs).coerceIn(1_000_000L, 48_000_000L)) / 1_000_000_000f
                 }
-                lastFrameNanos = frameTimeNanos
-                val twoPi = (2.0 * PI).toFloat()
-                phaseRad = (phaseRad + dtSec * (twoPi / AmbientMeshMath.MESH_CYCLE_SECONDS)) % twoPi
-                invalidate()
-                if (animationActive) {
-                    Choreographer.getInstance().postFrameCallback(this)
-                } else {
-                    choreographerRunning = false
-                    lastFrameNanos = 0L
-                }
+                lastFrameNs = frameTimeNanos
+
+                primaryAngleDeg = (primaryAngleDeg + PRIMARY_DEG_PER_SEC * dtSec) % 360f
+                secondaryAngleDeg = (secondaryAngleDeg + SECONDARY_DEG_PER_SEC * dtSec + 360f) % 360f
+                layerPrimary.rotation = primaryAngleDeg
+                layerSecondary.rotation = secondaryAngleDeg
+
+                Choreographer.getInstance().postFrameCallback(this)
             }
         }
 
         init {
+            clipChildren = true
+            clipToPadding = true
+            addView(layerPrimary, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
+            addView(layerSecondary, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
+            addView(scrimOverlayView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
             setMeshPalette(meshPalette)
+        }
+
+        fun setMicroTexture(bitmap: Bitmap?) {
+            val valid = bitmap?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+            val previousOwned = currentMicroTexture
+            currentMicroTexture = valid
+            if (valid != null) {
+                layerPrimary.setImageBitmap(valid)
+                layerSecondary.setImageBitmap(valid)
+            } else {
+                val fb = ensureFallbackTexture()
+                layerPrimary.setImageBitmap(fb)
+                layerSecondary.setImageBitmap(fb)
+            }
+            if (previousOwned != null && previousOwned !== valid && !previousOwned.isRecycled) {
+                previousOwned.recycle()
+            }
         }
 
         fun setAccentGlowColor(color: Int) {
             val opaque = (0xFF shl 24) or (color and 0x00FFFFFF)
             if (accentGlowColor == opaque) return
             accentGlowColor = opaque
-            rebuildBlobShader(3, opaque, 0x8A)
-            invalidate()
+            rebuildBlobShader(3, opaque, 0x98)
+            if (currentMicroTexture == null) {
+                val fb = rebuildFallbackTexture()
+                layerPrimary.setImageBitmap(fb)
+                layerSecondary.setImageBitmap(fb)
+            }
         }
 
         fun setMeshPalette(palette: AmbientMeshMath.MeshPalette) {
             meshPalette = palette
-            basePaint.color = (0xFF shl 24) or (palette.baseColor and 0x00FFFFFF)
+            fallbackBasePaint.color = (0xFF shl 24) or (palette.baseColor and 0x00FFFFFF)
             veilAlpha = AmbientMeshMath.computeAdaptiveVeilAlpha(
                 palette.averageLuminance,
                 palette.primaryBlob,
                 palette.secondaryBlob,
                 palette.tertiaryBlob
             )
-            rebuildBlobShader(0, palette.primaryBlob, 0xCC)
-            rebuildBlobShader(1, palette.secondaryBlob, 0xB8)
-            rebuildBlobShader(2, palette.tertiaryBlob, 0xA8)
-            rebuildBlobShader(3, accentGlowColor, 0x8A)
-            invalidate()
+            scrimOverlayView.setVeilAlpha(veilAlpha)
+            rebuildBlobShader(0, palette.primaryBlob, 0xD8)
+            rebuildBlobShader(1, palette.secondaryBlob, 0xC4)
+            rebuildBlobShader(2, palette.tertiaryBlob, 0xB4)
+            rebuildBlobShader(3, accentGlowColor, 0x98)
+            if (currentMicroTexture == null) {
+                val fb = rebuildFallbackTexture()
+                layerPrimary.setImageBitmap(fb)
+                layerSecondary.setImageBitmap(fb)
+            }
         }
 
         private fun rebuildBlobShader(idx: Int, rgbColor: Int, centerAlpha: Int) {
@@ -4636,65 +4977,239 @@ class NowPlayingView(
                 floatArrayOf(0f, 0.52f, 1f),
                 Shader.TileMode.CLAMP
             )
-            blobShaders[idx] = gradient
-            blobPaints[idx].shader = gradient
+            fallbackBlobShaders[idx] = gradient
+            fallbackBlobPaints[idx].shader = gradient
+        }
+
+        private fun ensureFallbackTexture(): Bitmap {
+            val existing = fallbackPaletteTexture
+            if (existing != null && !existing.isRecycled) return existing
+            return rebuildFallbackTexture()
+        }
+
+        private fun rebuildFallbackTexture(): Bitmap {
+            val size = 64
+            var bmp = fallbackPaletteTexture
+            if (bmp == null || bmp.isRecycled) {
+                bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                fallbackPaletteTexture = bmp
+            }
+            fallbackCanvas.setBitmap(bmp)
+            val s = size.toFloat()
+            fallbackCanvas.drawRect(0f, 0f, s, s, fallbackBasePaint)
+            for (i in 0 until 4) {
+                val shader = fallbackBlobShaders[i] ?: continue
+                AmbientMeshMath.computeBlobCenterAndRadius(i, 0f, s, s, fallbackScratch)
+                val cx = fallbackScratch[0]
+                val cy = fallbackScratch[1]
+                val radius = fallbackScratch[2]
+                fallbackBlobMatrices[i].setScale(radius, radius)
+                fallbackBlobMatrices[i].postTranslate(cx, cy)
+                shader.setLocalMatrix(fallbackBlobMatrices[i])
+                fallbackCanvas.drawCircle(cx, cy, radius, fallbackBlobPaints[i])
+            }
+            bmp.getPixels(fallbackPixels, 0, size, 0, 0, size, size)
+            val boosted = com.laguku.player.ui.glass.StackBlur.boostVibrancePixels(fallbackPixels, 1.5f)
+            val blurred = com.laguku.player.ui.glass.StackBlur.blurPixels(boosted, size, size, 10)
+            bmp.setPixels(blurred, 0, size, 0, 0, size, size)
+            return bmp
         }
 
         fun setAmoledProgress(progress: Float) {
             val clamped = progress.coerceIn(0f, 1f)
             if (amoledProgress == clamped) return
             amoledProgress = clamped
-            invalidate()
+            val hideLayers = clamped >= 0.999f
+            val vis = if (hideLayers) GONE else VISIBLE
+            if (layerPrimary.visibility != vis) {
+                layerPrimary.visibility = vis
+                layerSecondary.visibility = vis
+            }
+            scrimOverlayView.setAmoledProgress(clamped)
+            updateLoopState()
         }
 
         fun setAnimationActive(active: Boolean) {
             if (animationActive == active) return
             animationActive = active
-            if (active && !choreographerRunning) {
-                choreographerRunning = true
-                lastFrameNanos = 0L
-                Choreographer.getInstance().postFrameCallback(frameCallback)
-            } else if (!active && choreographerRunning) {
-                runCatching { Choreographer.getInstance().removeFrameCallback(frameCallback) }
-                choreographerRunning = false
-                lastFrameNanos = 0L
+            updateLoopState()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w <= 0 || h <= 0) return
+            val squareSide = max(w, h)
+            updateLayerBounds(layerPrimary, squareSide)
+            updateLayerBounds(layerSecondary, squareSide)
+        }
+
+        private fun updateLayerBounds(view: ImageView, side: Int) {
+            val lp = view.layoutParams as? LayoutParams ?: return
+            if (lp.width != side || lp.height != side) {
+                lp.width = side
+                lp.height = side
+                lp.gravity = Gravity.CENTER
+                view.layoutParams = lp
             }
+            view.pivotX = side * 0.5f
+            view.pivotY = side * 0.5f
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            updateLoopState()
+        }
+
+        override fun onVisibilityChanged(changedView: View, visibility: Int) {
+            super.onVisibilityChanged(changedView, visibility)
+            updateLoopState()
         }
 
         override fun onDetachedFromWindow() {
-            setAnimationActive(false)
+            animationActive = false
+            stopRotationLoop()
+            layerPrimary.setImageBitmap(null)
+            layerSecondary.setImageBitmap(null)
+            currentMicroTexture?.takeIf { !it.isRecycled }?.recycle()
+            currentMicroTexture = null
+            fallbackPaletteTexture?.takeIf { !it.isRecycled }?.recycle()
+            fallbackPaletteTexture = null
             super.onDetachedFromWindow()
         }
 
-        override fun onDraw(canvas: Canvas) {
-            val w = width.toFloat()
-            val h = height.toFloat()
-            if (w <= 0f || h <= 0f) return
-            if (amoledProgress >= 0.999f) {
-                canvas.drawColor(0xFF000000.toInt())
-                return
+        private fun shouldRunLoop(): Boolean {
+            return animationActive &&
+                amoledProgress < 0.999f &&
+                isAttachedToWindow &&
+                visibility == VISIBLE &&
+                isShown
+        }
+
+        private fun updateLoopState() {
+            if (shouldRunLoop()) {
+                startRotationLoop()
+            } else {
+                stopRotationLoop()
+            }
+        }
+
+        private fun startRotationLoop() {
+            if (choreographerRunning) return
+            choreographerRunning = true
+            lastFrameNs = 0L
+            Choreographer.getInstance().postFrameCallback(frameCallback)
+        }
+
+        private fun stopRotationLoop() {
+            if (choreographerRunning) {
+                runCatching { Choreographer.getInstance().removeFrameCallback(frameCallback) }
+                choreographerRunning = false
+                lastFrameNs = 0L
+            }
+        }
+
+        private class ScrimDitherOverlayView(context: Context) : View(context) {
+            private var veilAlpha: Float = 0.25f
+            private var amoledProgress: Float = 0f
+            private val scrimPaint = Paint()
+            private val amoledPaint = Paint().apply { color = 0xFF000000.toInt() }
+            private val ditherBitmap: Bitmap = createMicroDitherBitmap()
+            private val ditherShader = BitmapShader(ditherBitmap, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+            private val ditherPaint = Paint().apply {
+                shader = ditherShader
+                alpha = 7
             }
 
-            canvas.drawRect(0f, 0f, w, h, basePaint)
-            for (i in 0 until 4) {
-                val shader = blobShaders[i] ?: continue
-                AmbientMeshMath.computeBlobCenterAndRadius(i, phaseRad, w, h, blobTransformScratch)
-                val cx = blobTransformScratch[0]
-                val cy = blobTransformScratch[1]
-                val radius = blobTransformScratch[2]
-                blobMatrices[i].setScale(radius, radius)
-                blobMatrices[i].postTranslate(cx, cy)
-                shader.setLocalMatrix(blobMatrices[i])
-                canvas.drawCircle(cx, cy, radius, blobPaints[i])
+            init {
+                isClickable = false
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
             }
 
-            veilPaint.alpha = (veilAlpha * 255f).roundToInt().coerceIn(0, 255)
-            canvas.drawRect(0f, 0f, w, h, veilPaint)
-
-            if (amoledProgress > 0.002f) {
-                amoledPaint.alpha = (amoledProgress * 255f).roundToInt().coerceIn(0, 255)
-                canvas.drawRect(0f, 0f, w, h, amoledPaint)
+            fun setVeilAlpha(value: Float) {
+                val clamped = value.coerceIn(0f, 1f)
+                if (abs(veilAlpha - clamped) < 0.004f) return
+                veilAlpha = clamped
+                rebuildScrimShader(width, height)
+                invalidate()
             }
+
+            fun setAmoledProgress(progress: Float) {
+                val clamped = progress.coerceIn(0f, 1f)
+                if (amoledProgress == clamped) return
+                amoledProgress = clamped
+                invalidate()
+            }
+
+            override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                super.onSizeChanged(w, h, oldw, oldh)
+                rebuildScrimShader(w, h)
+            }
+
+            private fun rebuildScrimShader(w: Int, h: Int) {
+                if (w <= 0 || h <= 0) return
+                val topAlpha = ((0.30f + veilAlpha * 0.45f).coerceIn(0.24f, 0.85f) * 255f).roundToInt()
+                val midLowAlpha = ((0.16f + veilAlpha * 0.34f).coerceIn(0.14f, 0.70f) * 255f).roundToInt()
+                val midDockAlpha = ((0.28f + veilAlpha * 0.38f).coerceIn(0.24f, 0.78f) * 255f).roundToInt()
+                val bottomAlpha = ((0.52f + veilAlpha * 0.36f).coerceIn(0.45f, 0.90f) * 255f).roundToInt()
+                scrimPaint.shader = LinearGradient(
+                    0f,
+                    0f,
+                    0f,
+                    h.toFloat(),
+                    intArrayOf(
+                        topAlpha shl 24,
+                        midLowAlpha shl 24,
+                        midDockAlpha shl 24,
+                        bottomAlpha shl 24
+                    ),
+                    floatArrayOf(0f, 0.36f, 0.62f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                val w = width.toFloat()
+                val h = height.toFloat()
+                if (w <= 0f || h <= 0f) return
+                if (amoledProgress >= 0.999f) {
+                    canvas.drawColor(0xFF000000.toInt())
+                    return
+                }
+                if (scrimPaint.shader == null) {
+                    rebuildScrimShader(width, height)
+                }
+                canvas.drawRect(0f, 0f, w, h, scrimPaint)
+                canvas.drawRect(0f, 0f, w, h, ditherPaint)
+                if (amoledProgress > 0.002f) {
+                    amoledPaint.alpha = (amoledProgress * 255f).roundToInt().coerceIn(0, 255)
+                    canvas.drawRect(0f, 0f, w, h, amoledPaint)
+                }
+            }
+
+            override fun onDetachedFromWindow() {
+                ditherPaint.shader = null
+                if (!ditherBitmap.isRecycled) {
+                    ditherBitmap.recycle()
+                }
+                super.onDetachedFromWindow()
+            }
+
+            private fun createMicroDitherBitmap(): Bitmap {
+                val size = 64
+                val pix = IntArray(size * size)
+                var state = 0x13579BDF2468ACE1L
+                for (i in pix.indices) {
+                    state = state * 6364136223846793005L + 1442695040888963407L
+                    val v = ((state ushr 56) and 0xFFL).toInt()
+                    pix[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+                }
+                return Bitmap.createBitmap(pix, size, size, Bitmap.Config.ARGB_8888)
+            }
+        }
+
+        private companion object {
+            const val PRIMARY_DEG_PER_SEC = 7.2f // 50s per revolution
+            const val SECONDARY_DEG_PER_SEC = -6.0f // 60s per counter-revolution
         }
     }
 
@@ -4823,6 +5338,7 @@ class NowPlayingView(
     private class LyricsMaskRecyclerView(context: Context) : RecyclerView(context) {
         private var topDissolutionStrength: Float = 0f
         private var bottomDissolutionStrength: Float = 0f
+        private var bottomClipOffsetPx: Float = 0f
         private val topFadePx: Float = 52f * resources.displayMetrics.density
         private val bottomFadePx: Float = 60f * resources.displayMetrics.density
         private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -4845,6 +5361,13 @@ class NowPlayingView(
             setLayerType(LAYER_TYPE_HARDWARE, null)
         }
 
+        fun setBottomClipOffsetPx(offsetPx: Float) {
+            val clamped = offsetPx.coerceAtLeast(0f)
+            if (abs(bottomClipOffsetPx - clamped) < 0.25f) return
+            bottomClipOffsetPx = clamped
+            invalidate()
+        }
+
         fun setEdgeDissolutionStrengths(topStrength: Float, bottomStrength: Float) {
             val topClamped = topStrength.coerceIn(0f, 1f)
             val bottomClamped = bottomStrength.coerceIn(0f, 1f)
@@ -4854,30 +5377,220 @@ class NowPlayingView(
             invalidate()
         }
 
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN && bottomClipOffsetPx > 0f) {
+                val visibleBottom = (height - bottomClipOffsetPx).coerceAtLeast(0f)
+                if (ev.y > visibleBottom) return false
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+
         override fun dispatchDraw(canvas: Canvas) {
-            super.dispatchDraw(canvas)
             val w = width
             val h = height
-            if (w <= 0 || h <= 0) return
+            if (w <= 0 || h <= 0) {
+                super.dispatchDraw(canvas)
+                return
+            }
+            val visibleBottom = (h - bottomClipOffsetPx).coerceIn(0f, h.toFloat())
+            val saveCount = if (bottomClipOffsetPx > 0.5f) {
+                canvas.save().also {
+                    canvas.clipRect(0f, 0f, w.toFloat(), visibleBottom)
+                }
+            } else {
+                -1
+            }
 
-            if (topDissolutionStrength > 0.01f) {
-                val bandH = topFadePx.coerceAtMost(h * 0.25f)
+            super.dispatchDraw(canvas)
+
+            if (topDissolutionStrength > 0.01f && visibleBottom > 2f) {
+                val bandH = topFadePx.coerceAtMost(visibleBottom * 0.25f)
                 topMatrix.setScale(1f, bandH)
                 topGradient.setLocalMatrix(topMatrix)
                 maskPaint.shader = topGradient
                 maskPaint.alpha = (topDissolutionStrength * 255f).toInt().coerceIn(0, 255)
                 canvas.drawRect(0f, 0f, w.toFloat(), bandH, maskPaint)
             }
-            if (bottomDissolutionStrength > 0.01f) {
-                val bandH = bottomFadePx.coerceAtMost(h * 0.28f)
-                val y0 = h.toFloat() - bandH
+            if ((bottomDissolutionStrength > 0.01f || bottomClipOffsetPx > 0.5f) && visibleBottom > 2f) {
+                val bandH = bottomFadePx.coerceAtMost(visibleBottom * 0.28f)
+                val y0 = visibleBottom - bandH
+                val effectiveStrength = if (bottomClipOffsetPx > 0.5f) {
+                    max(bottomDissolutionStrength, 0.85f)
+                } else {
+                    bottomDissolutionStrength
+                }
                 bottomMatrix.setScale(1f, bandH)
                 bottomMatrix.postTranslate(0f, y0)
                 bottomGradient.setLocalMatrix(bottomMatrix)
                 maskPaint.shader = bottomGradient
-                maskPaint.alpha = (bottomDissolutionStrength * 255f).toInt().coerceIn(0, 255)
-                canvas.drawRect(0f, y0, w.toFloat(), h.toFloat(), maskPaint)
+                maskPaint.alpha = (effectiveStrength * 255f).toInt().coerceIn(0, 255)
+                canvas.drawRect(0f, y0, w.toFloat(), visibleBottom, maskPaint)
             }
+            if (saveCount >= 0) {
+                canvas.restoreToCount(saveCount)
+            }
+        }
+    }
+
+    private inner class LyricsFullscreenGrabberView(context: Context) : View(context) {
+        private val capsuleWidthPx = 68f * density
+        private val capsuleHeightPx = 18f * density
+        private val barWidthPx = 40f * density
+        private val barHeightPx = 4f * density
+        private val barRadiusPx = barHeightPx * 0.5f
+        private val capsuleGlass = LiquidGlassDrawable(
+            context = context,
+            cornerRadiusDp = 9f,
+            rimWidthDp = 0.9f
+        ).apply {
+            setTintProfile(baseFraction = 0.42f, accentFraction = 0.16f, preferAccentGlow = false)
+        }
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = LyricsFullscreenGrabberController.IDLE_BAR_COLOR
+        }
+        private val barRect = RectF()
+        private var highlightFraction: Float = 0f
+
+        init {
+            isClickable = true
+            isFocusable = true
+            capsuleGlass.alpha = 0
+        }
+
+        fun setPalette(newPalette: CoverPalette) {
+            capsuleGlass.setPalette(newPalette)
+            capsuleGlass.setPureLiquidColor(newPalette.vividPrimary)
+            invalidate()
+        }
+
+        fun setGlassTransparency(level: Float) {
+            capsuleGlass.setContinuousTransparency(level)
+            invalidate()
+        }
+
+        fun setAccessibilityFlags(flags: LiquidGlassDrawable.AccessibilityFlags) {
+            capsuleGlass.setAccessibilityFlags(flags)
+            invalidate()
+        }
+
+        fun setAmoledProgress(progress: Float) {
+            capsuleGlass.setAmoledProgress(progress)
+            invalidate()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w <= 0 || h <= 0) return
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            val capHalfW = capsuleWidthPx * 0.5f
+            val capHalfH = capsuleHeightPx * 0.5f
+            capsuleGlass.setBounds(
+                (cx - capHalfW).roundToInt(),
+                (cy - capHalfH).roundToInt(),
+                (cx + capHalfW).roundToInt(),
+                (cy + capHalfH).roundToInt()
+            )
+            val barHalfW = barWidthPx * 0.5f
+            val barHalfH = barHeightPx * 0.5f
+            barRect.set(cx - barHalfW, cy - barHalfH, cx + barHalfW, cy + barHalfH)
+        }
+
+        private fun applyHighlightFraction(value: Float) {
+            highlightFraction = value.coerceIn(0f, 1f)
+            capsuleGlass.alpha = (highlightFraction * 255f).roundToInt().coerceIn(0, 255)
+            invalidate()
+        }
+
+        private fun animateHighlight(target: Float) {
+            val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
+            if (reduced || !hostActive) {
+                SpringAnimatorHelper.cancelSpring(this, CHANNEL_GRABBER_GLOW)
+                applyHighlightFraction(target)
+                return
+            }
+            val snappy = SpringAnimatorHelper.SPRING_SNAPPY
+            SpringAnimatorHelper.animateSpring(
+                key = this,
+                start = highlightFraction,
+                target = target.coerceIn(0f, 1f),
+                stiffness = snappy.stiffness,
+                dampingRatio = snappy.dampingRatio,
+                channel = CHANNEL_GRABBER_GLOW,
+                onUpdate = { v -> applyHighlightFraction(v) }
+            )
+        }
+
+        override fun onDetachedFromWindow() {
+            SpringAnimatorHelper.cancelSpring(this, CHANNEL_GRABBER_GLOW)
+            super.onDetachedFromWindow()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            if (width <= 0 || height <= 0) return
+            if (highlightFraction > 0.005f) {
+                capsuleGlass.draw(canvas)
+            }
+            barPaint.color = LyricsRecyclerAdapter.LyricMotionMath.interpolateColor(
+                LyricsFullscreenGrabberController.IDLE_BAR_COLOR,
+                LyricsFullscreenGrabberController.ACTIVE_BAR_COLOR,
+                highlightFraction
+            )
+            canvas.drawRoundRect(barRect, barRadiusPx, barRadiusPx, barPaint)
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (visibility != VISIBLE || alpha <= 0.05f) return false
+            val nowMs = SystemClock.elapsedRealtime()
+            val travelPx = resolveGrabberTravelPx()
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    SpringAnimatorHelper.cancelSpring(this@NowPlayingView, CHANNEL_LYRICS_FULLSCREEN)
+                    lyricsGrabberController.onTouchDown(event.rawY, nowMs)
+                    animateHighlight(1f)
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val p = lyricsGrabberController.onTouchMove(
+                        rawY = event.rawY,
+                        nowMs = nowMs,
+                        travelDistancePx = travelPx,
+                        touchSlopPx = touchSlop.toFloat()
+                    )
+                    applyLyricsFullscreenProgress(p)
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    val isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
+                    val prevFs = lyricsGrabberController.isFullscreen
+                    val decision = lyricsGrabberController.onTouchRelease(
+                        rawY = event.rawY,
+                        isCancel = isCancel,
+                        travelDistancePx = travelPx
+                    )
+                    animateHighlight(0f)
+                    if (decision.wasTap) {
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        setLyricsFullscreenState(fullscreen = false, animate = true)
+                    } else {
+                        if (!isCancel && decision.targetFullscreen != prevFs) {
+                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
+                        setLyricsFullscreenState(
+                            fullscreen = decision.targetFullscreen,
+                            animate = true,
+                            initialVelocity = if (isCancel) 0f else decision.velocityProgressPerSec
+                        )
+                    }
+                    return true
+                }
+            }
+            return super.onTouchEvent(event)
         }
     }
 
@@ -4892,5 +5605,7 @@ class NowPlayingView(
         const val CHANNEL_POPOVER = 27
         const val CHANNEL_MODE_MORPH = 28
         const val CHANNEL_PLAY_SCALE_Y = 29
+        const val CHANNEL_LYRICS_FULLSCREEN = 30
+        const val CHANNEL_GRABBER_GLOW = 31
     }
 }

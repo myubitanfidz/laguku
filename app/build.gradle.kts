@@ -35,8 +35,8 @@ android {
         applicationId = "com.laguku.player"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.0.0"
+        versionCode = 5
+        versionName = "2.2.0"
     }
 
     signingConfigs {
