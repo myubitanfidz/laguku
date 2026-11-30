@@ -655,17 +655,23 @@ class MotionAndInteractiveUiTest {
         assertEquals(0.88f, NowPlayingView.UtilityPopoverSpec.SPRING_DAMPING_RATIO, 0.0001f)
         assertFalse(NowPlayingView.UtilityPopoverSpec.USES_INNER_GLASS)
         assertEquals(listOf("AUDIO_LAB", "SLEEP_TIMER", "AMOLED_MODE", "AB_LOOP", "PLAYBACK_SPEED"), NowPlayingView.UtilityPopoverSpec.CONTROLS)
+        assertTrue(NowPlayingView.UtilityPopoverSpec.shouldOpenUpwardFromTrigger(NowPlayingView.DisplayMode.FULL_COVER))
+        assertTrue(NowPlayingView.UtilityPopoverSpec.shouldOpenUpwardFromTrigger(NowPlayingView.DisplayMode.VINYL_DISC))
+        assertFalse(NowPlayingView.UtilityPopoverSpec.shouldOpenUpwardFromTrigger(NowPlayingView.DisplayMode.LYRICS_FOCUS))
     }
 
     @Test
-    fun nowPlaying_hasTopRightUtilityTriggerAndPopoverWithZeroInnerGlass() {
+    fun nowPlaying_hasEmptyTopHeaderAndContextualUtilityTriggerWithZeroInnerGlass() {
         val npSource = File("src/main/kotlin/com/laguku/player/ui/player/NowPlayingView.kt").readText()
         assertFalse(npSource.contains("labPill"))
         assertFalse(npSource.contains("timerPill"))
         assertFalse(npSource.contains("amoledPill"))
+        assertFalse(npSource.contains("topHeaderFrame"))
         assertTrue(npSource.contains("showUtilitiesMenu"))
         assertTrue(npSource.contains("utilityTrigger"))
-        assertTrue(npSource.contains("topHeaderFrame"))
+        assertTrue(npSource.contains("utilityTriggerPill"))
+        assertTrue(npSource.contains("dockUtilitySpacer"))
+        assertTrue(npSource.contains("positionUtilityPopoverCard"))
         assertTrue(npSource.contains("utilityPopoverCard"))
     }
 
@@ -1657,13 +1663,23 @@ class MotionAndInteractiveUiTest {
     }
 
     @Test
-    fun nowPlayingHeader_removesCollapseBtnAndTopGrabberKeepingOnlyUtilityTrigger() {
+    fun nowPlayingHeader_isEmptyAndUtilityTriggerFollows5ADockAndLyricsHeader() {
         val npSource = File("src/main/kotlin/com/laguku/player/ui/player/NowPlayingView.kt").readText()
         assertFalse(npSource.contains("collapseBtn"))
         assertFalse(npSource.contains("collapseBtnGlass"))
         assertFalse(npSource.contains("ic_chevron_down"))
         assertFalse(npSource.contains("cd_back"))
-        assertTrue(npSource.contains("topHeaderFrame.addView(\n            utilityTrigger") || npSource.contains("topHeaderFrame.addView(\r\n            utilityTrigger"))
+        assertFalse(npSource.contains("topHeaderFrame"))
+        assertTrue(npSource.contains("contentColumn.addView(\n            utilityTrigger") || npSource.contains("contentColumn.addView(\r\n            utilityTrigger"))
+        assertTrue(npSource.contains("dockTrackRow.addView(dockUtilitySpacer"))
         assertFalse(File("src/main/res/drawable/ic_chevron_down.xml").exists())
+
+        val manifestSource = File("src/main/AndroidManifest.xml").readText()
+        assertFalse(manifestSource.contains("RECORD_AUDIO"))
+
+        val vinylSource = File("src/main/kotlin/com/laguku/player/ui/player/VinylDiscVisualizerView.kt").readText()
+        assertTrue(vinylSource.contains("MAX_BEAT_RINGS = 4"))
+        assertTrue(vinylSource.contains("RadialGradient"))
+        assertFalse(vinylSource.contains("ringPhases"))
     }
 }

@@ -7,6 +7,7 @@ import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.SweepGradient
 import android.view.Choreographer
@@ -15,6 +16,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
+import com.laguku.player.audio.BassOnsetDetector
 import com.laguku.player.model.CoverPalette
 import com.laguku.player.ui.glass.CoverPaletteExtractor
 import com.laguku.player.ui.motion.SpringAnimatorHelper
@@ -96,6 +98,19 @@ class VinylDiscVisualizerView(context: Context) : FrameLayout(context) {
     private var targetVisualizerLevel: Float = 0f
     private var smoothedVisualizerLevel: Float = 0f
 
+    private var telemetryProvider: (() -> Long)? = null
+    private var lastObservedBeatSeq: Int = 0
+    private var hasObservedTelemetrySeq: Boolean = false
+    private var smoothedBassEnergy: Float = 0f
+    private var smoothedAmbientEnergy: Float = 0f
+
+    private class BeatWaveRing {
+        var active: Boolean = false
+        var progress: Float = 0f
+        var strength: Float = 0f
+        var durationSec: Float = 0.68f
+    }
+
     // Pre-allocated Paints and geometry caches (zero allocations in onDraw)
     private val vinylBasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -131,11 +146,17 @@ class VinylDiscVisualizerView(context: Context) : FrameLayout(context) {
     private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
+    private val backlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val backlightColors = IntArray(3)
     private val ripplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2f * density
     }
-    private val ringPhases = floatArrayOf(0f, 0.33f, 0.66f)
+    private val beatRings = Array(MAX_BEAT_RINGS) { BeatWaveRing() }
+    private var nextRingSlot: Int = 0
+    private var activeRingCount: Int = 0
     private val grooveRadii = FloatArray(GROOVE_COUNT)
 
     private var cachedDiscRadius = 0f
@@ -168,20 +189,66 @@ class VinylDiscVisualizerView(context: Context) : FrameLayout(context) {
             platterView.rotation = turntablePhysics.discAngleDeg
 
             val prevVis = smoothedVisualizerLevel
-            smoothedVisualizerLevel += (targetVisualizerLevel - smoothedVisualizerLevel) * 0.25f
-            if (!reducedMotion && (smoothedVisualizerLevel > 0.01f || isPlaying)) {
-                for (i in ringPhases.indices) {
-                    ringPhases[i] = (ringPhases[i] + dtSec * 0.55f) % 1f
+            val prevBacklight = (smoothedAmbientEnergy * 0.58f + smoothedBassEnergy * 0.42f).coerceIn(0f, 1f)
+            val prevRingCount = activeRingCount
+
+            val telemetryBits = telemetryProvider?.invoke() ?: 0L
+            val seq = BassOnsetDetector.unpackBeatSeq(telemetryBits)
+            val beatStrength = BassOnsetDetector.unpackBeatStrength(telemetryBits)
+            val rawBass = BassOnsetDetector.unpackBassEnergy(telemetryBits)
+            val rawAmbient = BassOnsetDetector.unpackAmbientEnergy(telemetryBits)
+
+            if (hasObservedTelemetrySeq) {
+                if (seq != lastObservedBeatSeq && isPlaying && !reducedMotion) {
+                    spawnBeatRing(beatStrength)
                 }
+            } else {
+                hasObservedTelemetrySeq = true
+            }
+            lastObservedBeatSeq = seq
+
+            if (isPlaying) {
+                smoothedVisualizerLevel += (targetVisualizerLevel - smoothedVisualizerLevel) * 0.25f
+                val effectiveAmbient = maxOf(rawAmbient, targetVisualizerLevel * 0.65f)
+                val ambientAlpha = (dtSec * 8f).coerceIn(0.05f, 0.40f)
+                val bassAlpha = (dtSec * 14f).coerceIn(0.08f, 0.55f)
+                smoothedAmbientEnergy += (effectiveAmbient - smoothedAmbientEnergy) * ambientAlpha
+                smoothedBassEnergy += (rawBass - smoothedBassEnergy) * bassAlpha
+            } else {
+                val decay = (1f - dtSec * 6f).coerceIn(0f, 1f)
+                smoothedVisualizerLevel *= decay
+                smoothedAmbientEnergy *= decay
+                smoothedBassEnergy *= decay
             }
 
-            if (smoothedVisualizerLevel > 0.01f || prevVis > 0.01f) {
+            var ringsLeft = 0
+            if (!reducedMotion) {
+                for (i in beatRings.indices) {
+                    val ring = beatRings[i]
+                    if (!ring.active) continue
+                    ring.progress += dtSec / ring.durationSec
+                    if (ring.progress >= 1f) {
+                        ring.active = false
+                        ring.progress = 1f
+                    } else {
+                        ringsLeft++
+                    }
+                }
+            } else if (activeRingCount > 0) {
+                clearBeatRings()
+            }
+            activeRingCount = ringsLeft
+
+            val nowBacklight = (smoothedAmbientEnergy * 0.58f + smoothedBassEnergy * 0.42f).coerceIn(0f, 1f)
+            if (activeRingCount > 0 || prevRingCount > 0 || nowBacklight > 0.01f || prevBacklight > 0.01f || smoothedVisualizerLevel > 0.01f || prevVis > 0.01f) {
                 rippleLayer.invalidate()
             }
 
-            if (!spinning && !isPlaying && smoothedVisualizerLevel <= 0.01f) {
+            if (!spinning && !isPlaying && !hasActiveBeatVisuals()) {
                 smoothedVisualizerLevel = 0f
-                if (prevVis > 0.01f) {
+                smoothedAmbientEnergy = 0f
+                smoothedBassEnergy = 0f
+                if (prevBacklight > 0.01f || prevRingCount > 0 || prevVis > 0.01f) {
                     rippleLayer.invalidate()
                 }
                 stopLoop()
@@ -213,8 +280,9 @@ class VinylDiscVisualizerView(context: Context) : FrameLayout(context) {
     fun setPalette(newPalette: CoverPalette) {
         if (palette == newPalette) return
         palette = newPalette
+        rebuildBacklightShader()
         platterView.invalidate()
-        if (smoothedVisualizerLevel > 0.01f) {
+        if (hasActiveBeatVisuals()) {
             rippleLayer.invalidate()
         }
     }
@@ -256,6 +324,17 @@ class VinylDiscVisualizerView(context: Context) : FrameLayout(context) {
 
     fun getCurrentSpeedDegPerSec(): Float = turntablePhysics.currentSpeedDegPerSec
 
+    fun setTelemetryProvider(provider: (() -> Long)?) {
+        telemetryProvider = provider
+        hasObservedTelemetrySeq = false
+        if (provider == null) {
+            clearBeatRings()
+            smoothedBassEnergy = 0f
+            smoothedAmbientEnergy = 0f
+            rippleLayer.invalidate()
+        }
+    }
+
     fun setVisualizerLevel(level: Float) {
         targetVisualizerLevel = level.coerceIn(0f, 1f)
         if (!isPlaying || !isHostActive || !isModeActive || visibility != VISIBLE) {
@@ -286,6 +365,7 @@ class VinylDiscVisualizerView(context: Context) : FrameLayout(context) {
         platterView.rotation = turntablePhysics.discAngleDeg
 
         sheenPaint.shader = SweepGradient(0f, 0f, SHEEN_COLORS, SHEEN_POSITIONS)
+        rebuildBacklightShader()
         ensureDefaultCover()
         updateShaderMatrix()
         platterView.invalidate()
@@ -323,7 +403,64 @@ class VinylDiscVisualizerView(context: Context) : FrameLayout(context) {
             isAttachedToWindow &&
             visibility == VISIBLE &&
             isShown &&
-            (isPlaying || turntablePhysics.currentSpeedDegPerSec > COAST_STOP_EPSILON || smoothedVisualizerLevel > 0.01f)
+            (isPlaying || turntablePhysics.currentSpeedDegPerSec > COAST_STOP_EPSILON || hasActiveBeatVisuals())
+    }
+
+    private fun hasActiveBeatVisuals(): Boolean {
+        return activeRingCount > 0 ||
+            smoothedBassEnergy > 0.01f ||
+            smoothedAmbientEnergy > 0.01f ||
+            smoothedVisualizerLevel > 0.01f
+    }
+
+    private fun spawnBeatRing(strength: Float) {
+        val clamped = strength.coerceIn(0.18f, 1f)
+        var chosen: BeatWaveRing? = null
+        for (i in beatRings.indices) {
+            if (!beatRings[i].active) {
+                chosen = beatRings[i]
+                break
+            }
+        }
+        if (chosen == null) {
+            chosen = beatRings[nextRingSlot]
+            nextRingSlot = (nextRingSlot + 1) % beatRings.size
+        }
+        chosen.active = true
+        chosen.progress = 0f
+        chosen.strength = clamped
+        chosen.durationSec = 0.62f + clamped * 0.14f
+        if (activeRingCount < beatRings.size) {
+            activeRingCount++
+        }
+    }
+
+    private fun clearBeatRings() {
+        for (i in beatRings.indices) {
+            beatRings[i].active = false
+            beatRings[i].progress = 0f
+        }
+        activeRingCount = 0
+    }
+
+    private fun rebuildBacklightShader() {
+        val radius = cachedMaxAvail
+        if (radius <= 1f) {
+            backlightPaint.shader = null
+            return
+        }
+        val rgb = palette.accentGlow and 0x00FFFFFF
+        backlightColors[0] = (0x9E shl 24) or rgb
+        backlightColors[1] = (0x44 shl 24) or rgb
+        backlightColors[2] = rgb
+        backlightPaint.shader = RadialGradient(
+            0f,
+            0f,
+            radius,
+            backlightColors,
+            BACKLIGHT_STOPS,
+            Shader.TileMode.CLAMP
+        )
     }
 
     private fun updateLoopState() {
@@ -333,8 +470,12 @@ class VinylDiscVisualizerView(context: Context) : FrameLayout(context) {
             stopLoop()
             if (!isHostActive || !isModeActive || visibility != VISIBLE) {
                 turntablePhysics.stopSpeedOnly()
-                if (smoothedVisualizerLevel > 0f) {
+                hasObservedTelemetrySeq = false
+                if (hasActiveBeatVisuals()) {
                     smoothedVisualizerLevel = 0f
+                    smoothedBassEnergy = 0f
+                    smoothedAmbientEnergy = 0f
+                    clearBeatRings()
                     rippleLayer.invalidate()
                 }
             }
@@ -391,23 +532,59 @@ class VinylDiscVisualizerView(context: Context) : FrameLayout(context) {
         }
 
         override fun onDraw(canvas: Canvas) {
-            val vis = smoothedVisualizerLevel
-            if (vis <= 0.01f || width <= 0 || height <= 0 || cachedDiscRadius <= 0f) return
+            if (width <= 0 || height <= 0 || cachedDiscRadius <= 0f) return
             val cx = width * 0.5f
             val cy = height * 0.5f
+
+            // 1. Soft backlight aura responding to ambientEnergy + bassEnergy
+            val backlightPulse = (smoothedAmbientEnergy * 0.58f + smoothedBassEnergy * 0.42f).coerceIn(0f, 1f)
+            if (backlightPulse > 0.01f && backlightPaint.shader != null && cachedMaxAvail > 1f) {
+                val glowScale = 0.86f + backlightPulse * 0.14f
+                val alphaInt = ((0.22f + backlightPulse * 0.78f) * backlightPulse * 185f).toInt().coerceIn(0, 175)
+                if (alphaInt > 0) {
+                    backlightPaint.alpha = alphaInt
+                    canvas.save()
+                    canvas.translate(cx, cy)
+                    canvas.scale(glowScale, glowScale)
+                    canvas.drawCircle(0f, 0f, cachedMaxAvail, backlightPaint)
+                    canvas.restore()
+                }
+            }
+
+            // 2. Real-time beat-triggered decelerating wave rings (zero allocations)
+            if (activeRingCount <= 0) return
             val discRadius = cachedDiscRadius
             val maxRippleExpand = cachedMaxAvail - discRadius
             if (maxRippleExpand <= 2f) return
-            val accentRgb = palette.accentGlow and 0x00FFFFFF
-            for (i in ringPhases.indices) {
-                val phase = ringPhases[i]
-                val r = discRadius + phase * maxRippleExpand * (0.45f + vis * 0.55f)
-                val alpha = ((1f - phase) * vis * 130f).toInt().coerceIn(0, 140)
-                if (alpha > 0) {
-                    ripplePaint.color = (alpha shl 24) or accentRgb
-                    ripplePaint.strokeWidth = (1.5f + vis * 1.5f) * density
-                    canvas.drawCircle(cx, cy, r, ripplePaint)
-                }
+
+            val accent = palette.accentGlow
+            val ar = (accent ushr 16) and 0xFF
+            val ag = (accent ushr 8) and 0xFF
+            val ab = accent and 0xFF
+            val baseR = 232
+            val baseG = 238
+            val baseB = 248
+
+            for (i in beatRings.indices) {
+                val ring = beatRings[i]
+                if (!ring.active) continue
+                val p = ring.progress.coerceIn(0f, 1f)
+                val oneMinusP = 1f - p
+                val easeOut = 1f - oneMinusP * oneMinusP * oneMinusP
+                val radius = discRadius + easeOut * maxRippleExpand * (0.52f + 0.48f * ring.strength)
+                val fadeIn = (p / 0.08f).coerceAtMost(1f)
+                val alphaFrac = fadeIn * oneMinusP * oneMinusP
+                val peakAlpha = 70f + ring.strength * 140f
+                val alpha = (alphaFrac * peakAlpha).toInt().coerceIn(0, 215)
+                if (alpha <= 0) continue
+
+                val tintMix = (0.45f + ring.strength * 0.55f).coerceIn(0f, 1f)
+                val rCol = (baseR + (ar - baseR) * tintMix).toInt().coerceIn(0, 255)
+                val gCol = (baseG + (ag - baseG) * tintMix).toInt().coerceIn(0, 255)
+                val bCol = (baseB + (ab - baseB) * tintMix).toInt().coerceIn(0, 255)
+                ripplePaint.color = (alpha shl 24) or (rCol shl 16) or (gCol shl 8) or bCol
+                ripplePaint.strokeWidth = (1.15f + ring.strength * 2.05f) * density * (1f - p * 0.35f)
+                canvas.drawCircle(cx, cy, radius, ripplePaint)
             }
         }
     }
@@ -510,6 +687,9 @@ class VinylDiscVisualizerView(context: Context) : FrameLayout(context) {
         private const val INERTIA_DOWN_SECONDS = 0.65f
         private const val COAST_STOP_EPSILON = 0.15f
         private const val GROOVE_COUNT = 16
+        private const val MAX_BEAT_RINGS = 4
+
+        private val BACKLIGHT_STOPS = floatArrayOf(0.45f, 0.76f, 1.0f)
 
         private val SHEEN_COLORS = intArrayOf(
             0x00FFFFFF,

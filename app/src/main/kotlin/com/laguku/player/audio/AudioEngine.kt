@@ -28,6 +28,7 @@ import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -184,6 +185,9 @@ class AudioEngine(private val context: Context) {
     private var pendingVisualizerLevel: Float = 0f
 
     private val visualizerDispatchPending = AtomicBoolean(false)
+    private val bassOnsetDetector = BassOnsetDetector()
+    private val pendingDetectorReset = AtomicBoolean(false)
+    private val visualizerTelemetryBits = AtomicLong(0L)
 
     private val visualizerDispatchRunnable = Runnable {
         visualizerDispatchPending.set(false)
@@ -584,6 +588,7 @@ class AudioEngine(private val context: Context) {
     fun pause() {
         if (released.get()) return
         setPlayingState(false)
+        clearVisualizerTelemetry()
         enqueueCommand(EngineCommand.Pause)
     }
 
@@ -762,8 +767,20 @@ class AudioEngine(private val context: Context) {
     fun setVisualizerActive(active: Boolean) {
         dspChain.visualizerEnabled = active
         if (!active) {
+            clearVisualizerTelemetry()
             notifyVisualizerLevel(0f)
         }
+    }
+
+    /**
+     * Returns packed lock-free beat/energy telemetry from the read-only PCM tap:
+     * `(beatSeq[16], beatStrength[16], bassEnergy[16], ambientEnergy[16])`.
+     */
+    fun getVisualizerTelemetryBits(): Long = visualizerTelemetryBits.get()
+
+    private fun clearVisualizerTelemetry() {
+        pendingDetectorReset.set(true)
+        visualizerTelemetryBits.updateAndGet { prev -> prev and (0xFFFFL shl 48) }
     }
 
     fun startVolumeRampIn(durationMs: Long) {
@@ -1036,6 +1053,7 @@ class AudioEngine(private val context: Context) {
         when (cmd) {
             is EngineCommand.Release -> return false
             is EngineCommand.Stop -> {
+                clearVisualizerTelemetry()
                 releaseWakeLock()
                 cleanupPlaybackResources()
             }
@@ -1119,6 +1137,7 @@ class AudioEngine(private val context: Context) {
 
             dspChain.configure(targetRate, session.quality.codec, session.track.replayGainDb)
             dspChain.applyConfig(dspConfig)
+            clearVisualizerTelemetry()
             if (startPlaying) {
                 dspChain.triggerFadeIn(AudioDspChain.DEFAULT_FADE_IN_MS)
             }
@@ -1443,6 +1462,11 @@ class AudioEngine(private val context: Context) {
         }
 
         if (dspChain.visualizerEnabled && playing) {
+            if (pendingDetectorReset.compareAndSet(true, false)) {
+                bassOnsetDetector.resetEnergyState()
+            }
+            bassOnsetDetector.processPcmFloat(pcmFloatBuffer, activeFrames, channels, activeSampleRate)
+            visualizerTelemetryBits.set(bassOnsetDetector.packTelemetryBits())
             val now = SystemClock.elapsedRealtime()
             if (now - lastVisualizerDispatchMs >= 33L) {
                 lastVisualizerDispatchMs = now
@@ -1539,6 +1563,7 @@ class AudioEngine(private val context: Context) {
     }
 
     private fun performSeek(positionMs: Long) {
+        clearVisualizerTelemetry()
         if (usingFallback) {
             runCatching {
                 if (fallbackPrepared) {

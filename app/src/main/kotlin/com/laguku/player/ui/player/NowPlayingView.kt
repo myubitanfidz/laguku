@@ -1052,6 +1052,9 @@ class NowPlayingView(
 
         fun computeTriggerMorphAlpha(openProgress: Float): Float =
             1f - (openProgress.coerceIn(0f, 1f) / 0.25f).coerceIn(0f, 1f)
+
+        fun shouldOpenUpwardFromTrigger(mode: DisplayMode): Boolean =
+            mode != DisplayMode.LYRICS_FOCUS
     }
 
     class UtilityMenuState {
@@ -1465,16 +1468,15 @@ class NowPlayingView(
     private var currentCoverCornerRadiusPx: Float = 20f * density
     private val anchorPosA = IntArray(2)
     private val anchorPosB = IntArray(2)
-    private val anchorPosHeader = IntArray(2)
+    private val anchorPosUtility = IntArray(2)
     private val anchorPosStage = IntArray(2)
     private val hitTestLoc = IntArray(2)
 
     private val ambientMeshView = AmbientMeshBackdropView(context)
     private val contentColumn = FrameLayout(context)
 
-    // Top 50% Display-Only Area (+ top-right utility trigger & passive popover info block)
+    // Top 50% Display-Only Area (100% clean top space + passive popover info block)
     private val topDisplayZone = LinearLayout(context)
-    private val topHeaderFrame = FrameLayout(context)
     private val popoverTrackInfoBlock = LinearLayout(context)
     private val albumTitleView = TextView(context)
     private val qualityBadgeRow = LinearLayout(context)
@@ -1551,6 +1553,7 @@ class NowPlayingView(
     private val trackArtistView = TextView(context)
     private val favoriteButton = ImageButton(context)
     private val queueButton = ImageButton(context)
+    private val dockUtilitySpacer = View(context)
 
     // Dock Row 2: WaveformPillSeekBarView
     private val seekWaveformView = WaveformPillSeekBarView(context)
@@ -1571,10 +1574,11 @@ class NowPlayingView(
     private val modeSlotViews = ArrayList<ModeSlotView>(3)
     private val accentModeSlotViews = ArrayList<ModeSlotView>(3)
 
-    // Top-Right Utility Trigger + Origin-Aware Inline Popover
+    // Single-Action 5A Micro Glass Utility Trigger + Origin-Aware Inline Popover
     private val utilityTrigger = FrameLayout(context)
+    private val utilityTriggerPill = FrameLayout(context)
     private val utilityTriggerIcon = ImageView(context)
-    private val utilityTriggerGlass = LiquidGlassDrawable(context, 22f, rimWidthDp = MetadataGlassSpec.RIM_WIDTH_DP)
+    private val utilityTriggerGlass = LiquidGlassDrawable(context, 16f, rimWidthDp = 0.65f)
     private val utilityDotView = View(context)
     private val utilityDotBg = GradientDrawable().apply { shape = GradientDrawable.OVAL }
     private val utilityMenuState = UtilityMenuState()
@@ -1582,6 +1586,7 @@ class NowPlayingView(
     private val utilityPopoverCard = LinearLayout(context)
     private val utilityPopoverContent = LinearLayout(context)
     private val utilityPopoverGlass = LiquidGlassDrawable(context, 20f, rimWidthDp = MetadataGlassSpec.RIM_WIDTH_DP)
+    private var popoverMaxHeightPx: Int = (resources.displayMetrics.heightPixels * 0.65f).toInt()
     private var popoverLabStatusTv: TextView? = null
     private var popoverLyricOffsetStatusTv: TextView? = null
     private var popoverTimerStatusTv: TextView? = null
@@ -1639,14 +1644,14 @@ class NowPlayingView(
             dp(20),
             bottomInsetPx + dp(14)
         )
-        (utilityPopoverCard.layoutParams as? LayoutParams)?.let { lp ->
-            lp.topMargin = topInsetPx + dp(60)
-            utilityPopoverCard.layoutParams = lp
+        if (utilityPopoverScrim.visibility == View.VISIBLE) {
+            positionUtilityPopoverCard()
         }
     }
 
     fun attachEngine(engine: AudioEngine?) {
         audioEngine = engine
+        vinylDiscView.setTelemetryProvider(engine?.let { eng -> { eng.getVisualizerTelemetryBits() } })
         if (engine != null) {
             onTrackChanged(engine.getCurrentTrack())
             onQualityChanged(engine.getCurrentQuality())
@@ -2214,6 +2219,11 @@ class NowPlayingView(
         SpringAnimatorHelper.cancelSpring(this, CHANNEL_AMOLED)
         SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
         utilityTrigger.alpha = 1f
+        utilityTrigger.isEnabled = true
+        utilityTriggerPill.alpha = 1f
+        utilityTriggerPill.scaleX = 1f
+        utilityTriggerPill.scaleY = 1f
+        utilityTriggerPill.translationY = 0f
         utilityTriggerIcon.alpha = 1f
         utilityTriggerIcon.rotation = 0f
         utilityPopoverContent.alpha = 1f
@@ -2243,6 +2253,11 @@ class NowPlayingView(
         contentColumn.addView(
             bottomControlDock,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+        )
+
+        contentColumn.addView(
+            utilityTrigger,
+            LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.END)
         )
 
         lyricsGrabberView.apply {
@@ -2287,11 +2302,6 @@ class NowPlayingView(
         topDisplayZone.gravity = Gravity.CENTER_HORIZONTAL
         topDisplayZone.clipChildren = false
         topDisplayZone.clipToPadding = false
-
-        topHeaderFrame.apply {
-            clipChildren = false
-            clipToPadding = false
-        }
 
         // Passive 3-line track info block hosted at the top of the ••• utility popover
         popoverTrackInfoBlock.apply {
@@ -2364,11 +2374,18 @@ class NowPlayingView(
                 outline.setRoundRect(0, 0, view.width, view.height, r)
             }
         }
-        utilityTrigger.apply {
+        utilityTriggerGlass.setRimIntensity(0.28f)
+        utilityTriggerPill.apply {
             background = utilityTriggerGlass
             elevation = 0f
             outlineProvider = triggerOutline
             clipToOutline = true
+        }
+        utilityTrigger.apply {
+            background = null
+            elevation = 0f
+            clipChildren = false
+            clipToPadding = false
             contentDescription = context.getString(R.string.cd_utility_menu)
             LiquidGlassPressAnimator.attach(this, LiquidGlassPressAnimator.PressStyle.COMPACT, utilityTriggerGlass)
             setOnClickListener {
@@ -2381,27 +2398,22 @@ class NowPlayingView(
         }
         utilityTriggerIcon.apply {
             setImageResource(R.drawable.ic_more_horiz)
-            imageTintList = ColorStateList.valueOf(0xE6FFFFFF.toInt())
+            imageTintList = ColorStateList.valueOf(0xCCFFFFFF.toInt())
             scaleType = ImageView.ScaleType.CENTER_INSIDE
         }
         utilityDotView.apply {
             background = utilityDotBg
             visibility = View.GONE
         }
-        utilityTrigger.addView(utilityTriggerIcon, LayoutParams(dp(20), dp(20), Gravity.CENTER))
-        utilityTrigger.addView(
+        utilityTriggerPill.addView(utilityTriggerIcon, LayoutParams(dp(16), dp(16), Gravity.CENTER))
+        utilityTriggerPill.addView(
             utilityDotView,
-            LayoutParams(dp(7), dp(7), Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(8)
-                marginEnd = dp(8)
+            LayoutParams(dp(5), dp(5), Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(5)
+                marginEnd = dp(5)
             }
         )
-
-        topHeaderFrame.addView(
-            utilityTrigger,
-            LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.END)
-        )
-        topDisplayZone.addView(topHeaderFrame, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(44)))
+        utilityTrigger.addView(utilityTriggerPill, LayoutParams(dp(32), dp(32), Gravity.CENTER))
 
         buildCenterStage()
         topDisplayZone.addView(
@@ -3414,11 +3426,12 @@ class NowPlayingView(
 
     private fun setZenMode(enabled: Boolean) {
         zenModeActive = enabled
+        utilityTrigger.isEnabled = !enabled
         if (enabled) {
-            SpringAnimatorHelper.springDismiss(topHeaderFrame, toTranslationY = -dp(12).toFloat(), toScale = 0.98f)
+            SpringAnimatorHelper.springDismiss(utilityTriggerPill, toTranslationY = -dp(8).toFloat(), toScale = 0.92f)
             SpringAnimatorHelper.springDismiss(bottomControlDock, toTranslationY = dp(18).toFloat(), toScale = 0.98f)
         } else {
-            SpringAnimatorHelper.springReveal(topHeaderFrame, fromTranslationY = -dp(12).toFloat(), fromScale = 0.98f)
+            SpringAnimatorHelper.springReveal(utilityTriggerPill, fromTranslationY = -dp(8).toFloat(), fromScale = 0.92f)
             SpringAnimatorHelper.springReveal(bottomControlDock, fromTranslationY = dp(18).toFloat(), fromScale = 0.98f)
         }
         updateLyricTunerVisibility(animate = true)
@@ -3490,10 +3503,14 @@ class NowPlayingView(
         dockTrackRow.addView(metadataBlock, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
             marginEnd = dp(8)
         })
-        dockTrackRow.addView(favoriteButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-            marginEnd = dp(4)
+        dockTrackRow.addView(queueButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+            marginEnd = dp(2)
         })
-        dockTrackRow.addView(queueButton, LinearLayout.LayoutParams(dp(48), dp(48)))
+        dockTrackRow.addView(favoriteButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+            marginEnd = dp(2)
+        })
+        dockUtilitySpacer.visibility = View.INVISIBLE
+        dockTrackRow.addView(dockUtilitySpacer, LinearLayout.LayoutParams(dp(48), dp(48)))
         bottomControlDock.addView(
             dockTrackRow,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
@@ -3883,10 +3900,10 @@ class NowPlayingView(
         var metaToMiniDx = 0f
         var metaToMiniDy = 0f
 
-        if (coverW > 0 && topHeaderFrame.width > 0 && metadataBlock.width > 0) {
-            offsetInContentColumn(topHeaderFrame, anchorPosHeader)
+        if (coverW > 0 && dockTrackRow.width > 0 && metadataBlock.width > 0) {
+            offsetInContentColumn(dockTrackRow, anchorPosUtility)
             offsetInContentColumn(stageFrame, anchorPosStage)
-            val topHeaderBottomY = (anchorPosHeader[1] + topHeaderFrame.height).toFloat()
+            val topHeaderBottomY = (contentColumn.paddingTop + dp(8)).toFloat()
             val stageTopY = anchorPosStage[1].toFloat()
             val headerGeom = LyricsHeaderLayoutMath.computeGeometry(
                 topHeaderBottomPx = topHeaderBottomY,
@@ -3903,7 +3920,7 @@ class NowPlayingView(
                 }
             }
 
-            val miniLeftX = anchorPosHeader[0].toFloat()
+            val miniLeftX = (anchorPosUtility[0] - bottomControlDock.translationX).toFloat()
             lastMiniCoverLeftXInContent = miniLeftX
             lastMiniCoverTopYInContent = headerGeom.lyricsHeaderTopY
             val miniCenterX = miniLeftX + dp(22).toFloat()
@@ -3978,10 +3995,20 @@ class NowPlayingView(
         metadataBlock.scaleX = state.metadataScale
         metadataBlock.scaleY = state.metadataScale
 
+        val showFavQueue = state.favQueueAlpha > 0.01f
+        favoriteButton.visibility = if (showFavQueue) View.VISIBLE else View.INVISIBLE
         favoriteButton.alpha = state.favQueueAlpha
         favoriteButton.isEnabled = state.favQueueAlpha > 0.5f
+        queueButton.visibility = if (showFavQueue) View.VISIBLE else View.INVISIBLE
         queueButton.alpha = state.favQueueAlpha
         queueButton.isEnabled = state.favQueueAlpha > 0.5f
+        if (dockUtilitySpacer.width > 0 && utilityTrigger.width > 0) {
+            offsetInContentColumn(dockUtilitySpacer, anchorPosUtility)
+            val dockSpacerX = anchorPosUtility[0].toFloat() - bottomControlDock.translationX
+            val dockSpacerY = anchorPosUtility[1].toFloat() - bottomControlDock.translationY
+            utilityTrigger.translationX = dockSpacerX - utilityTrigger.left.toFloat()
+            utilityTrigger.translationY = (dockSpacerY - utilityTrigger.top.toFloat()) + metadataBlock.translationY
+        }
 
         val showLyrics = state.lyricsAlpha > 0.01f
         lyricsContainer.visibility = if (showLyrics) View.VISIBLE else View.GONE
@@ -4216,12 +4243,12 @@ class NowPlayingView(
             customTempoActive = tempoCustom
         )
         utilityTriggerGlass.setTintProfile(
-            baseFraction = 0.52f,
-            accentFraction = if (anyActive) 0.24f else 0.12f,
+            baseFraction = if (anyActive) 0.22f else 0.14f,
+            accentFraction = if (anyActive) 0.24f else 0.08f,
             preferAccentGlow = anyActive
         )
         utilityTriggerIcon.imageTintList = ColorStateList.valueOf(
-            if (anyActive) palette.accentGlow else 0xE6FFFFFF.toInt()
+            if (anyActive) palette.accentGlow else 0xCCFFFFFF.toInt()
         )
         utilityDotBg.setColor(palette.accentGlow)
         utilityDotView.visibility = if (anyActive) View.VISIBLE else View.GONE
@@ -4557,7 +4584,12 @@ class NowPlayingView(
 
         val popoverScroll = object : ScrollView(context) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val maxH = (resources.displayMetrics.heightPixels * 0.72f).toInt()
+                val fallbackMaxH = (resources.displayMetrics.heightPixels * 0.68f).toInt()
+                val maxH = if (popoverMaxHeightPx > 0) {
+                    popoverMaxHeightPx.coerceAtMost(fallbackMaxH)
+                } else {
+                    fallbackMaxH
+                }
                 val clampedHSpec = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, clampedHSpec)
             }
@@ -4682,14 +4714,67 @@ class NowPlayingView(
         }
     }
 
+    private fun positionUtilityPopoverCard(
+        openUpward: Boolean = UtilityPopoverSpec.shouldOpenUpwardFromTrigger(displayMode)
+    ): Float {
+        val scrimW = utilityPopoverScrim.width.takeIf { it > 0 }
+            ?: width.takeIf { it > 0 }
+            ?: resources.displayMetrics.widthPixels
+        val scrimH = utilityPopoverScrim.height.takeIf { it > 0 }
+            ?: height.takeIf { it > 0 }
+            ?: resources.displayMetrics.heightPixels
+        val topSafe = topInsetPx + dp(12)
+        val bottomSafe = dp(16)
+        val gap = dp(8)
+
+        val triggerPos = anchorPosUtility
+        utilityTrigger.getLocationInWindow(triggerPos)
+        val tx = triggerPos[0]
+        val ty = triggerPos[1]
+        utilityPopoverScrim.getLocationInWindow(triggerPos)
+        val relLeft = (tx - triggerPos[0]).toFloat()
+        val relTop = (ty - triggerPos[1]).toFloat()
+        val triggerW = (utilityTrigger.width.takeIf { it > 0 } ?: dp(48)).toFloat()
+        val triggerH = (utilityTrigger.height.takeIf { it > 0 } ?: dp(48)).toFloat()
+        val pillTop = relTop + dp(8)
+        val pillBottom = relTop + triggerH - dp(8)
+        val pillRight = relLeft + triggerW - dp(8)
+        val marginEnd = (scrimW - pillRight).roundToInt().coerceAtLeast(dp(12))
+
+        popoverMaxHeightPx = if (openUpward) {
+            (pillTop - gap - topSafe).roundToInt().coerceAtLeast(dp(180))
+        } else {
+            (scrimH - (pillBottom + gap) - bottomSafe).roundToInt().coerceAtLeast(dp(180))
+        }
+
+        val lp = (utilityPopoverCard.layoutParams as? LayoutParams)
+            ?: LayoutParams(dp(288), LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END)
+        utilityPopoverCard.measure(
+            MeasureSpec.makeMeasureSpec(dp(288), MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(scrimH, MeasureSpec.AT_MOST)
+        )
+        val cardW = utilityPopoverCard.measuredWidth.toFloat()
+        val cardH = utilityPopoverCard.measuredHeight.toFloat()
+        val maxTop = (scrimH - cardH - bottomSafe).roundToInt().coerceAtLeast(topSafe)
+        lp.marginEnd = marginEnd
+        lp.topMargin = if (openUpward) {
+            (pillTop - gap - cardH).roundToInt().coerceIn(topSafe, maxTop)
+        } else {
+            (pillBottom + gap).roundToInt().coerceIn(topSafe, maxTop)
+        }
+        utilityPopoverCard.layoutParams = lp
+        utilityPopoverCard.pivotX = (cardW - dp(16)).coerceAtLeast(0f)
+        utilityPopoverCard.pivotY = if (openUpward) cardH else 0f
+        return cardH
+    }
+
     private fun showUtilitiesMenu() {
         refreshUtilityPopoverLiveState()
         utilityMenuState.open()
         SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
         utilityPopoverScrim.visibility = View.VISIBLE
-        val cardW = (utilityPopoverCard.width.takeIf { it > 0 } ?: dp(288)).toFloat()
-        utilityPopoverCard.pivotX = (cardW - dp(22)).coerceAtLeast(0f)
-        utilityPopoverCard.pivotY = 0f
+        val openUpward = UtilityPopoverSpec.shouldOpenUpwardFromTrigger(displayMode)
+        positionUtilityPopoverCard(openUpward)
 
         val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
         if (!hostActive || reduced) {
@@ -4747,9 +4832,11 @@ class NowPlayingView(
         utilityMenuState.close()
         if (utilityPopoverScrim.visibility != View.VISIBLE) return
         SpringAnimatorHelper.cancelSpring(utilityPopoverCard, CHANNEL_POPOVER)
-        val cardW = (utilityPopoverCard.width.takeIf { it > 0 } ?: dp(288)).toFloat()
-        utilityPopoverCard.pivotX = (cardW - dp(22)).coerceAtLeast(0f)
-        utilityPopoverCard.pivotY = 0f
+        val openUpward = UtilityPopoverSpec.shouldOpenUpwardFromTrigger(displayMode)
+        val cardW = (utilityPopoverCard.width.takeIf { it > 0 } ?: utilityPopoverCard.measuredWidth.takeIf { it > 0 } ?: dp(288)).toFloat()
+        val cardH = (utilityPopoverCard.height.takeIf { it > 0 } ?: utilityPopoverCard.measuredHeight).toFloat()
+        utilityPopoverCard.pivotX = (cardW - dp(16)).coerceAtLeast(0f)
+        utilityPopoverCard.pivotY = if (openUpward) cardH else 0f
 
         val reduced = SpringAnimatorHelper.isReducedMotionEnabled(context)
         if (!hostActive || reduced) {
